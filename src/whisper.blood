@@ -36,15 +36,19 @@ impl std.Show for Error {
 /// The language to ask for: the one given, English for English-only models, else whisper's own guess.
 pub fn language_of(o: Options) -> str {
     if o.language is .Some(l) && l.len() > 0 { return l.clone() }
-    let name: str = (std.path.file_name(o.weights) ?? "").lower()
+    let name: str = (bloodsubsync.files.name(o.weights) ?? "").lower()
     if name.ends_with(".en.bin") || name.contains(".en.") { "en" } else { "auto" }
 }
 
-/// A value as the option of a filter: `\`, `:` and `'` mean something else there.
-pub fn escaped(value: str) -> str {
+/// A value as the option of a filter. ffmpeg reads it twice, first to find the filters and then to find
+/// their options, and takes one level of backslashes away each time.
+pub fn escaped(value: str) -> str { guarded(guarded(value, "\\':"), "\\'[],;") }
+
+/// Puts a backslash before each of the `special` characters.
+priv fn guarded(text: str, special: str) -> str {
     let out: str = ""
-    for c in value.chars() {
-        if c == '\\' || c == ':' || c == '\'' { out.push("\\") }
+    for c in text.chars() {
+        for s in special.chars() { if s == c { out.push("\\") } }
         out.push_char(c)
     }
     out
@@ -114,7 +118,7 @@ pub fn speech(s: bloodsubsync.media.Source, o: Options) -> Vec<f64> needs { std.
         std.Log.warn("reference '${s.path}' already contains $streams embedded subtitle stream(s); those may be a better sync reference than whisper transcription -- consider '--vad subs_then_webrtc' or '--reference-stream s:0'.")
     }
     let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodsubsync") catch { e => fail .Media { why: "$e" } }
-    let destination: str = std.path.join(dir.path(), "whisper.srt")
+    let destination: str = bloodsubsync.files.join(dir.path(), "whisper.srt")
     let argv: Vec<str> = [s.ffmpeg.clone()]
     argv.append_cloned(s.window())
     for a in ["-loglevel", "error", "-nostdin", "-i", s.path.clone()] { argv.push(a.clone()) }

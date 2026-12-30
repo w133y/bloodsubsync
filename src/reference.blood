@@ -25,7 +25,7 @@ priv const PROTOCOLS: [str; 5] = ["http://", "https://", "rtmp://", "rtsp://", "
 pub fn is_remote(path: str) -> bool { PROTOCOLS.any({ p => path.starts_with(p) }) }
 
 /// The extension without its dot, empty when there is none.
-pub fn extension(path: str) -> str { std.path.extension(path) ?? "" }
+pub fn extension(path: str) -> str { bloodsubsync.files.extension(path) }
 
 /// Everything before the extension.
 pub fn stem(path: str) -> str {
@@ -60,16 +60,16 @@ pub fn tool(a: bloodsubsync.cli.Args, name: str) -> str needs { std.sys.Env, std
     let file: str = if std.os.target() is .Windows { "$name.exe" } else { name.clone() }
     let place: str = a.ffmpeg_path.clone() ?? { return resource(file) }
     let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(place)
-    if stat is .Some(s) && s.kind is .Dir { return std.path.join(place, file) }
+    if stat is .Some(s) && s.kind is .Dir { return bloodsubsync.files.join(place, file) }
     // The path of ffmpeg itself: ffprobe is next to it.
     if name == "ffmpeg" { return place }
-    std.path.join(std.path.parent(place) ?? "", file)
+    bloodsubsync.files.join(bloodsubsync.files.folder(place), file)
 }
 
 /// Bundles of ffsubsync tell in this variable where they keep ffmpeg.
 priv fn resource(file: str) -> str needs { std.sys.Env } {
     let dir: str = std.sys.Env.var_non_empty("ffsubsync_resources_xj48gjdkl340") ?? { return file.clone() }
-    std.path.join(std.path.join(dir, "ffmpeg-bin"), file)
+    bloodsubsync.files.join(bloodsubsync.files.join(dir, "ffmpeg-bin"), file)
 }
 
 pub fn source(a: bloodsubsync.cli.Args) -> bloodsubsync.media.Source needs { std.sys.Env, std.sys.Fs } {
@@ -160,7 +160,7 @@ priv fn from_transcript(a: bloodsubsync.cli.Args, s: bloodsubsync.media.Source, 
 
 /// The shell leaves `~` alone in `--flag=~/file`, and ffmpeg does not know it.
 priv fn at_home(path: str) -> str needs { std.sys.Env } {
-    if path != "~" && !path.starts_with("~/") { return path.clone() }
+    if path != "~" && !path.starts_with("~/") && !(std.os.target() is .Windows && path.starts_with("~\\")) { return path.clone() }
     let home: str = std.sys.Env.var_non_empty("HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? { return path.clone() }
     home.push(path[1..path.len()])
     home
@@ -169,7 +169,7 @@ priv fn at_home(path: str) -> str needs { std.sys.Env } {
 priv fn from_copy(s: bloodsubsync.media.Source) -> Vec<f64> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.Log } fails { Error } {
     let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodsubsync") catch { e => fail Error { why: "$e" } }
     let local: bloodsubsync.media.Source = s.clone()
-    let path: str = std.path.join(dir.path(), "reference.mka")
+    let path: str = bloodsubsync.files.join(dir.path(), "reference.mka")
     if bloodsubsync.media.copy_sound(s, path) ?? false { local.path = path }
     let signal: std.Result<Vec<f64>, bloodsubsync.media.Error> = try bloodsubsync.media.voice(local)
     std.r#test.TempDir.close(move dir) ?? ()

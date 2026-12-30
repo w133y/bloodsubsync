@@ -24,7 +24,18 @@ cd bloodsubsync
 blood build bloodsubsync.main -o bloodsubsync
 ~~~
 
-It was built and tested on Linux x86_64 (Ubuntu 24.04, ffmpeg 6.1). macOS and Windows are untested.
+It was tested on Linux x86_64 (Ubuntu 24.04, ffmpeg 6.1) and on Windows 11 (ffmpeg 8.0). macOS is untested.
+
+The Windows program was built on Linux, and building on Windows itself is untested. Blood writes the code
+for Windows with
+
+~~~
+blood build bloodsubsync.main --emit ir --target x86_64-pc-windows-msvc -o ir-win
+~~~
+
+and Clang and `lld-link` turn it into a program with the libraries of the Visual Studio Build Tools and the
+Windows SDK. Blood's [Windows guide](https://github.com/anomalyco/blood/blob/dev/docs/windows-bootstrap.md)
+has the details.
 
 Use
 ---
@@ -89,6 +100,8 @@ Changed on purpose:
   arbitrary offset.
 - `--vad auditok` listens to the sound as one piece. ffsubsync starts over every 100 seconds and marks too
   much as speech.
+- `--whisper-weights` takes paths with a colon or a quote, which every full path on Windows has. ffmpeg 8.0
+  refuses the filter ffsubsync writes for them.
 - `.sub` files can be written, not only read. Extensions may be in upper case, and `.vtt` works as a
   reference.
 - The encoding detector is new, so it can guess differently. On 2033 samples it was right 1993 times, the
@@ -99,8 +112,8 @@ How it was checked
 ------------------
 ffsubsync 0.5.1 served as the reference for every part:
 
-- 38 runs on video, audio and subtitles gave byte-identical files. Offsets, scores and framerate ratios
-  were identical too, except for the score of `--vad auditok`, for the reason above.
+- 38 runs on video, audio and subtitles gave byte-identical files, on Linux and on Windows. Offsets, scores
+  and framerate ratios were identical too, except for the score of `--vad auditok`, for the reason above.
 - The voice detector gave the same answers as WebRTC's C code on 24,000 windows at each of 8, 16, 32 and
   48 kHz.
 - 20,000 random srt files, 6,000 styled scripts written in five formats, 150 merges and 252 random inputs

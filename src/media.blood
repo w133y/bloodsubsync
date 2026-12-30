@@ -133,7 +133,7 @@ priv fn extract_together(s: Source, streams: [str]) -> Option<Vec<Vec<u8>>> need
     let argv: Vec<str> = [s.ffmpeg.clone(), "-loglevel", "fatal", "-nostdin", "-i", s.path.clone()]
     let paths: Vec<str> = []
     for i in 0..streams.len() {
-        let path: str = std.path.join(dir.path(), "embedded.$i.srt")
+        let path: str = bloodsubsync.files.join(dir.path(), "embedded.$i.srt")
         add(mut argv, ["-map", streams[i].clone(), "-f", "srt", path.clone()])
         paths.push(path)
     }

@@ -35,7 +35,7 @@ pub fn all(move a: bloodsubsync.cli.Args) -> u8 needs { std.sys.Fs, std.sys.Stdi
             std.sys.Stdio.eprintln("ERROR: cannot create a temporary directory")
             return 1
         }
-        let code: u8 = logged(a, beside, std.path.join(dir.path(), LOG_NAME))
+        let code: u8 = logged(a, beside, bloodsubsync.files.join(dir.path(), LOG_NAME))
         std.r#test.TempDir.close(move dir) ?? ()
         return code
     }
@@ -48,7 +48,7 @@ priv const LOG_NAME: str = "bloodsubsync.log"
 priv fn log_file(a: bloodsubsync.cli.Args) -> Option<str> needs { std.sys.Fs } {
     let dir: str = a.log_dir_path.clone()?
     let stat: std.sys.Stat = std.sys.Fs.stat(dir) ?? { return .None }
-    if stat.kind is .Dir { .Some(std.path.join(dir, LOG_NAME)) } else { .None }
+    if stat.kind is .Dir { .Some(bloodsubsync.files.join(dir, LOG_NAME)) } else { .None }
 }
 
 priv fn logged(a: bloodsubsync.cli.Args, beside: bool, log: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
@@ -105,14 +105,14 @@ priv fn array_of(path: str) -> str { "${bloodsubsync.reference.stem(path)}.npz" 
 priv fn pack(reference: str, files: [str]) needs { std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
     let dir: str = "$reference.${stamp()}"
     std.Log.info("creating test archive $dir.tar.gz...")
-    let root: str = std.path.file_name(dir) ?? "test-case"
+    let root: str = bloodsubsync.files.name(dir) ?? "test-case"
     let out: Vec<u8> = []
     let w: tar.Writer = tar.Writer.new()
     try {
         w.write_entry(tar.Header.dir(root), [], mut out)?
         for file in files {
             let data: Vec<u8> = std.sys.Fs.read(file) ?? { continue }
-            w.write_entry(tar.Header.file("$root/${std.path.file_name(file) ?? file}", data.len()), data, mut out)?
+            w.write_entry(tar.Header.file("$root/${bloodsubsync.files.name(file) ?? file}", data.len()), data, mut out)?
         }
         w.finish(mut out)?
     } catch { _ => fail Error { why: "the test archive could not be made" } }
@@ -237,8 +237,8 @@ priv fn check_values(a: bloodsubsync.cli.Args) fails { Error } {
 
 /// The srt files next to the reference that share its name, except the outputs of earlier runs.
 pub fn siblings(reference: str) -> Vec<str> needs { std.sys.Fs } {
-    let dir: str = std.path.parent(reference) ?? ""
-    let base: str = std.path.file_name(reference) ?? { return [] }
+    let dir: str = bloodsubsync.files.folder(reference)
+    let base: str = bloodsubsync.files.name(reference) ?? { return [] }
     let stem: str = bloodsubsync.reference.stem(base)
     let names: Vec<str> = []
     for entry in std.sys.Fs.list(if dir.len() == 0 { "." } else { dir }) ?? [] {
@@ -248,5 +248,5 @@ pub fn siblings(reference: str) -> Vec<str> needs { std.sys.Fs } {
         if own == stem || own.starts_with("$stem.") { names.push(name) }
     }
     names.sort_by({ x, y => x.cmp(y) })
-    Vec.from_fn(names.len(), { i => std.path.join(dir, names[i]) })
+    Vec.from_fn(names.len(), { i => bloodsubsync.files.join(dir, names[i]) })
 }
