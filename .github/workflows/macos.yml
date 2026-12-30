@@ -1,0 +1,86 @@
+# Builds the program on a Mac, tests it and compares it with ffsubsync. Started by hand.
+name: macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to add the program to, such as v0.1.0. Leave empty to only build and test.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check that the release has the same code
+        if: inputs.tag != ''
+        env:
+          TAG: ${{ inputs.tag }}
+        run: git diff --exit-code "refs/tags/$TAG" -- src package.blood package.lock
+      - name: Install Blood, ffmpeg and ffsubsync
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          brew install --quiet ffmpeg
+          python -m pip install --quiet "git+https://github.com/smacke/ffsubsync@de310ac"
+      - name: Check and test
+        run: |
+          blood check
+          blood lint
+          blood test
+      - name: Build
+        env:
+          BLOOD_CPU: generic
+        run: |
+          blood build bloodsubsync.main -o bloodsubsync
+          ./bloodsubsync --version
+          file bloodsubsync
+          otool -L bloodsubsync
+      - name: Compare with ffsubsync
+        run: python .github/compare.py ./bloodsubsync ffsubsync
+      - name: Pack
+        run: |
+          name="bloodsubsync-$(./bloodsubsync --version | cut -d' ' -f2)-macos-arm64"
+          mkdir -p "$name/licenses-of-blood"
+          cp bloodsubsync README.md LICENSE THIRD_PARTY_NOTICES.md "$name/"
+          cp "$HOME/.blood/default/"{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$name/licenses-of-blood/"
+          tar -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: "*.tar.gz"
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: inputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+      - name: Add the program and its checksum to the release
+        run: |
+          gh release download "$TAG" --pattern SHA256SUMS.txt
+          grep -v macos SHA256SUMS.txt > sums || true
+          sha256sum *.tar.gz >> sums
+          mv sums SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" *.tar.gz SHA256SUMS.txt --clobber
