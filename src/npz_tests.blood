@@ -1,0 +1,18 @@
+namespace bloodsubsync.npz
+
+test "a signal survives the way to a file and back" {
+    let signal: Vec<f64> = [0.0, 1.0, 1.0, 0.5, 0.0]
+    assert read(write(signal)?)? == signal
+}
+
+test "files of numpy are read" {
+    let archive: Vec<u8> = std.enc.base64_decode_vec("UEsDBC0AAAAIAAAAIQDyW+WU//////////8KABQAc3BlZWNoLm5weQEAEACoAAAAAAAAAE8AAAAAAAAAm+wX6hsQychQxlCtnpJanFykbqWgbpNmoa6joJ6WX1RSlJgXn1+UkgoSd0vMKU4FihdnJBakAvkapjqaOgq1ChQALgYU8MEelX5gD5MBAFBLAQItAy0AAAAIAAAAIQDyW+WUTwAAAKgAAAAKAAAAAAAAAAAAAACAAQAAAABzcGVlY2gubnB5UEsFBgAAAAABAAEAOAAAAIsAAAAAAA==", .Standard)?
+    assert read(archive)? == [0.0, 1.0, 1.0, 0.5, 0.0]
+    let single: Vec<u8> = std.text.from_hex("934e554d5059010076007b276465736372273a20273c6634272c2027666f727472616e5f6f72646572273a2046616c73652c20277368617065273a2028352c292c207d2020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020200a000000000000803f0000803f0000003f00000000")?
+    assert read(single)? == [0.0, 1.0, 1.0, 0.5, 0.0]
+}
+
+test "anything else is refused" {
+    assert (try read("hello")) is .Err(_)
+    assert (try read([])) is .Err(_)
+}

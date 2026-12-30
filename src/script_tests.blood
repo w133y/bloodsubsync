@@ -1,0 +1,33 @@
+namespace bloodsubsync.script
+
+priv const ASS: str = "[Script Info]\nTitle: Test\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,{\\i1}Hello{\\i0}\\Nthere, you\n"
+
+test "the format is found by the content" {
+    assert detect(ASS) is .Some(.Ass)
+    assert detect("WEBVTT\n\n00:01.000 --> 00:02.000\nx") is .Some(.WebVtt)
+    assert detect("{25}{50}x") is .Some(.MicroDvd)
+    assert detect("[10][20]x") is .Some(.Mpl2)
+    assert detect("1\n00:00:01,000 --> 00:00:02,000\nx") is .Some(.SubRip)
+    assert detect("nothing") is .None
+}
+
+test "a styled script keeps its styles and commas" {
+    let s: Script = parse(ASS)?
+    assert s.events[0].text == "{\\i1}Hello{\\i0}\\Nthere, you"
+    assert s.spans[0] == bloodsubsync.time.Span { start: 1_000_000, end: 2_500_000 }
+    let out: str = s.to_substation(s.spans, false)
+    assert out.contains("Title: Test\n")
+    assert out.contains("Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,{\\i1}Hello{\\i0}\\Nthere, you\n")
+}
+
+test "a styled script becomes plain text with the tags SubRip knows" {
+    let s: Script = parse(ASS)?
+    assert s.to_stamped(s.spans, false) == "1\n00:00:01,000 --> 00:00:02,500\n<i>Hello</i>\nthere, you\n\n"
+}
+
+test "MicroDVD counts frames, at a rate it may tell itself" {
+    let s: Script = parse("{1}{1}25.0\n{25}{50}one|two\n")?
+    assert s.spans[0] == bloodsubsync.time.Span { start: 1_000_000, end: 2_000_000 }
+    assert (s.to_microdvd(s.spans) ?? "").contains("{25}{50}one|two")
+    assert (try parse("{25}{50}no rate\n")) is .Err(.UnknownFps)
+}

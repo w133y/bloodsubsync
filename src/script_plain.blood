@@ -1,0 +1,437 @@
+/// The formats with little or no styling: SubRip and WebVTT as pysubs2 reads and writes them, and
+/// the frame and second based MicroDVD, MPL2 and TMP.
+namespace bloodsubsync.script
+
+/// The last moment SubRip can write, 99:59:59,999.
+priv const LAST_PLAIN_MS: i64 = 359_999_999
+
+@derive(Copy)
+priv struct Stamp {
+    priv ms: i64
+    priv end: u64
+}
+
+/// End of a run of `least` to `most` digits at `at`, or `.None`.
+priv fn digit_run(s: [u8], at: u64, least: u64, most: u64) -> Option<u64> {
+    let end: u64 = at
+    while end < s.len() && end < at + most && bloodsubsync.text.is_digit(s[end]) { end += 1 }
+    if end < at + least { .None } else { .Some(end) }
+}
+
+/// `H:M:S.fff` at `at`; the fraction is one to three digits after a dot or a comma.
+priv fn stamp_at(s: [u8], at: u64) -> Option<Stamp> {
+    let h: u64 = digit_run(s, at, 1, 2)?
+    if h >= s.len() || s[h] != ':' { return .None }
+    let m: u64 = digit_run(s, h + 1, 1, 2)?
+    if m >= s.len() || s[m] != ':' { return .None }
+    let sec: u64 = digit_run(s, m + 1, 1, 2)?
+    if sec >= s.len() || (s[sec] != '.' && s[sec] != ',') { return .None }
+    let end: u64 = digit_run(s, sec + 1, 1, 3)?
+    let fraction: i64 = bloodsubsync.text.digits_value(s, sec + 1, end)
+    for _ in end - sec - 1..3 { fraction *= 10 }
+    .Some(Stamp { ms: whole_ms(s, at, h, m, sec) + fraction, end })
+}
+
+/// `H:MM:SS` at `at`.
+priv fn short_stamp_at(s: [u8], at: u64) -> Option<Stamp> {
+    let h: u64 = digit_run(s, at, 1, 2)?
+    if h >= s.len() || s[h] != ':' { return .None }
+    let m: u64 = digit_run(s, h + 1, 2, 2)?
+    if m >= s.len() || s[m] != ':' { return .None }
+    let sec: u64 = digit_run(s, m + 1, 2, 2)?
+    .Some(Stamp { ms: whole_ms(s, at, h, m, sec), end: sec })
+}
+
+priv fn whole_ms(s: [u8], at: u64, h: u64, m: u64, sec: u64) -> i64 {
+    let hours: i64 = bloodsubsync.text.digits_value(s, at, h)
+    let minutes: i64 = bloodsubsync.text.digits_value(s, h + 1, m)
+    ((hours * 60 + minutes) * 60 + bloodsubsync.text.digits_value(s, m + 1, sec)) * 1000
+}
+
+/// WebVTT's `HHHH:MM:SS.fff`, whose hours may be missing.
+priv fn vtt_stamp_at(s: [u8], at: u64) -> Option<Stamp> {
+    let h: u64 = digit_run(s, at, 0, 4)?
+    if h < s.len() && s[h] == ':' {
+        if vtt_minutes_at(s, h + 1) is .Some(rest) {
+            return .Some(Stamp { ms: bloodsubsync.text.digits_value(s, at, h) * 3_600_000 + rest.ms, end: rest.end })
+        }
+    }
+    vtt_minutes_at(s, at)
+}
+
+priv fn vtt_minutes_at(s: [u8], at: u64) -> Option<Stamp> {
+    let m: u64 = digit_run(s, at, 2, 2)?
+    if m >= s.len() || s[m] != ':' { return .None }
+    let sec: u64 = digit_run(s, m + 1, 2, 2)?
+    if sec >= s.len() || s[sec] != '.' { return .None }
+    let end: u64 = digit_run(s, sec + 1, 2, 3)?
+    let whole: i64 = bloodsubsync.text.digits_value(s, at, m) * 60 + bloodsubsync.text.digits_value(s, m + 1, sec)
+    .Some(Stamp { ms: whole * 1000 + bloodsubsync.text.digits_value(s, sec + 1, end), end })
+}
+
+/// How many timestamps a line holds, and the first two of them.
+@derive(Copy)
+priv struct Stamps {
+    priv count: u64
+    priv start: i64
+    priv end: i64
+}
+
+priv fn stamps_in(line: str, vtt: bool) -> Stamps {
+    let s: [u8] = line
+    let out: Stamps = Stamps { count: 0, start: 0, end: 0 }
+    let i: u64 = 0
+    while i < s.len() {
+        if !bloodsubsync.text.is_digit(s[i]) && s[i] != ':' {
+            i += 1
+            continue
+        }
+        let found: Option<Stamp> = if vtt { vtt_stamp_at(s, i) } else { stamp_at(s, i) }
+        if found is .Some(stamp) {
+            if out.count == 0 { out.start = stamp.ms } else if out.count == 1 { out.end = stamp.ms }
+            out.count += 1
+            i = stamp.end
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+@inline
+priv fn skip_blanks(s: [u8], at: u64) -> u64 {
+    let i: u64 = at
+    while i < s.len() && s[i] == ' ' { i += 1 }
+    i
+}
+
+/// `<i>`, `</i>` and the same for `b`, `u` and `s` as override tags.
+priv fn tags_to_overrides(text: str) -> str {
+    let s: [u8] = text
+    let out: str = ""
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] != '<' {
+            i += 1
+            continue
+        }
+        let at: u64 = skip_blanks(s, i + 1)
+        let closing: bool = at < s.len() && s[at] == '/'
+        if closing { at = skip_blanks(s, at + 1) }
+        let name: u8 = if at < s.len() { s[at] } else { 0 }
+        let end: u64 = skip_blanks(s, std.num.min(at + 1, s.len()))
+        if (name == 'i' || name == 'b' || name == 'u' || name == 's') && end < s.len() && s[end] == '>' {
+            out.push(text[kept..i])
+            out.push("{\\")
+            out.push(text[at..at + 1])
+            out.push(if closing { "0}" } else { "1}" })
+            i = end + 1
+            kept = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[kept..text.len()])
+    out
+}
+
+/// Drops the HTML tags that have no override tag.
+priv fn without_html(text: str) -> str {
+    let s: [u8] = text
+    let out: str = ""
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] != '<' {
+            i += 1
+            continue
+        }
+        let at: u64 = skip_blanks(s, i + 1)
+        if at < s.len() && s[at] == '/' { at = skip_blanks(s, at + 1) }
+        let end: u64 = if at < s.len() && std.text.is_ascii_alpha(s[at]) { text.find_from(">", at) ?? s.len() } else { s.len() }
+        if end < s.len() {
+            out.push(text[kept..i])
+            i = end + 1
+            kept = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[kept..text.len()])
+    out
+}
+
+/// SubRip or WebVTT: every line with two timestamps opens an event.
+priv fn parse_stamped(text: str, vtt: bool) -> Script {
+    let out: Script = Script.new()
+    let body: Vec<str> = []
+    let span: Option<bloodsubsync.time.Span> = .None
+    for line in lines_of(text) {
+        let stamps: Stamps = stamps_in(line, vtt)
+        if stamps.count == 2 {
+            if span is .Some(at) { out.push(at.start, at.end, Event { text: stamped_text(body) }) }
+            body.clear()
+            span = .Some(bloodsubsync.time.Span { start: stamps.start, end: stamps.end })
+        } else {
+            body.push(line.clone())
+        }
+    }
+    if span is .Some(at) { out.push(at.start, at.end, Event { text: stamped_text(body) }) }
+    out
+}
+
+priv fn stamped_text(lines: [str]) -> str {
+    let n: u64 = lines.len()
+    // the number of the next cue is not part of this one
+    if n >= 2 && bloodsubsync.text.is_blank(lines[n - 2]) && is_number(bloodsubsync.text.strip(lines[n - 1])) { n -= 2 }
+    let joined: str = ""
+    for i in 0..n {
+        if i > 0 { joined.push("\n") }
+        joined.push(lines[i])
+    }
+    let tagged: str = tags_to_overrides(bloodsubsync.text.strip(joined))
+    bloodsubsync.text.replaced(without_html(tagged), "\n", "\\N")
+}
+
+priv fn is_number(s: str) -> bool { s.len() > 0 && bloodsubsync.text.skip_digits(s, 0) == s.len() }
+
+/// The events a plain format shows, by start time when `sorted`.
+priv fn visible(s: Script, spans: [bloodsubsync.time.Span], sorted: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.events.len() {
+        if is_text(s, s.events[i]) { out.push(i) }
+    }
+    if sorted {
+        out.sort_by({ a, b => bloodsubsync.time.to_millis(spans[a].start).cmp(bloodsubsync.time.to_millis(spans[b].start)).then(a.cmp(b)) })
+    }
+    out
+}
+
+/// SubRip, or WebVTT when `vtt`, with the events shown at `spans`.
+pub fn Script.to_stamped(s: Script, spans: [bloodsubsync.time.Span], vtt: bool) -> str {
+    let out: str = if vtt { "WEBVTT\n\n" } else { "" }
+    let separator: str = if vtt { "." } else { "," }
+    let number: u64 = 0
+    for i in visible(s, spans, vtt) {
+        number += 1
+        out.push("$number\n")
+        bloodsubsync.time.push_stamp(mut out, plain_ms(spans[i].start), separator)
+        out.push(" --> ")
+        bloodsubsync.time.push_stamp(mut out, plain_ms(spans[i].end), separator)
+        out.push("\n")
+        push_stamped_text(mut out, s, s.events[i])
+        out.push("\n\n")
+    }
+    out
+}
+
+priv fn plain_ms(us: i64) -> u64 { std.num.clamp(bloodsubsync.time.to_millis(us), 0, LAST_PLAIN_MS).to_u64() }
+
+/// The text of `e` with HTML tags for its styling and no blank lines.
+priv fn push_stamped_text(mut out: str, s: Script, e: Event) {
+    let text: str = plain_breaks(e.text)
+    let body: str = ""
+    for r in runs_of(s, text, base_look(s, e.style)) {
+        if r.look.strikeout { body.push("<s>") }
+        if r.look.underline { body.push("<u>") }
+        if r.look.italic { body.push("<i>") }
+        body.push(text[r.from..r.to])
+        if r.look.italic { body.push("</i>") }
+        if r.look.underline { body.push("</u>") }
+        if r.look.strikeout { body.push("</s>") }
+    }
+    let last: u8 = 0
+    let clean: view str = bloodsubsync.text.strip(body)
+    let from: u64 = 0
+    let bytes: [u8] = clean
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' && last == '\n' {
+            out.push(clean[from..i])
+            from = i + 1
+        }
+        last = bytes[i]
+    }
+    out.push(clean[from..clean.len()])
+}
+
+/// A line of a frame or decisecond format: two numbers and the text after them.
+@derive(Copy)
+priv struct Counted {
+    priv start: i64
+    priv end: i64
+    priv text: u64
+}
+
+/// `{12}{34}text`
+priv fn microdvd_line(line: str) -> Option<Counted> {
+    let s: [u8] = line
+    let at: u64 = 0
+    let values: [i64; 2] = [0; 2]
+    for k in 0u64..2 {
+        at = skip_blanks(s, at)
+        if at >= s.len() || s[at] != '{' { return .None }
+        let from: u64 = skip_blanks(s, at + 1)
+        let to: u64 = bloodsubsync.text.skip_digits(s, from)
+        at = skip_blanks(s, to)
+        if to == from || at >= s.len() || s[at] != '}' { return .None }
+        values[k] = bloodsubsync.text.digits_value(s, from, to)
+        at += 1
+    }
+    if at >= s.len() { return .None }
+    .Some(Counted { start: values[0], end: values[1], text: at })
+}
+
+/// `{Y:i}` becomes `{\i1}`, `{F:x}` a font, `{S:x}` a size and `{P:x,y}` a position.
+priv fn microdvd_text(raw: str) -> str {
+    let s: str = bloodsubsync.text.replaced(raw, "|", "\\N")
+    let out: str = ""
+    let from: u64 = 0
+    while from < s.len() {
+        let open: u64 = s.find_from("{", from) ?? s.len()
+        out.push(s[from..open])
+        if open == s.len() { break }
+        let close: u64 = s.find_from("}", open) ?? s.len()
+        if close < open + 4 || close == s.len() || s.byte(open + 2) != ':' {
+            out.push("{")
+            from = open + 1
+            continue
+        }
+        let value: view str = s[open + 3..close]
+        let kind: u8 = s.byte(open + 1)
+        if kind == 'Y' || kind == 'y' {
+            out.push("{")
+            for c in ["b", "i", "u"] {
+                if value.contains(c) { out.push("\\${c}1") }
+            }
+            out.push("}")
+        } else if kind == 'F' || kind == 'f' {
+            out.push("{\\fn$value}")
+        } else if kind == 'S' || kind == 's' {
+            out.push("{\\fs$value}")
+        } else if kind == 'P' && is_point(value) {
+            out.push("{\\pos($value)}")
+        } else {
+            out.push("{")
+            from = open + 1
+            continue
+        }
+        from = close + 1
+    }
+    bloodsubsync.text.strip(out).to_owned()
+}
+
+priv fn is_point(value: str) -> bool {
+    let comma: u64 = value.find(",") ?? { return false }
+    is_number(value[0..comma]) && is_number(value[comma + 1..value.len()])
+}
+
+priv fn parse_microdvd(text: str) -> Script fails { Error } {
+    let out: Script = Script.new()
+    for line in lines_of(text) {
+        let at: Counted = microdvd_line(line) ?? { continue }
+        let rest: view str = line[at.text..line.len()]
+        let fps: f64 = out.fps ?? {
+            // players agree on declaring the frame rate as the text of the first subtitle
+            let declared: f64 = if at.start == 1 && at.end == 1 { bloodsubsync.text.parse_float(rest) ?? 0.0 } else { 0.0 }
+            if !(declared > 0.0) { fail .UnknownFps }
+            out.fps = .Some(declared)
+            continue
+        }
+        out.push(frames_to_ms(at.start, fps), frames_to_ms(at.end, fps), Event { text: microdvd_text(rest) })
+    }
+    out
+}
+
+priv fn frames_to_ms(frames: i64, fps: f64) -> i64 { std.f64.round_ties_even(frames.to_f64() * (1000.0 / fps)).to_i64() }
+
+/// MicroDVD at the frame rate the script was read with, `.None` when it had none.
+pub fn Script.to_microdvd(s: Script, spans: [bloodsubsync.time.Span]) -> Option<str> {
+    let fps: f64 = s.fps?
+    let out: str = "{1}{1}${bloodsubsync.text.float_repr(fps)}\n"
+    for i in visible(s, spans, false) {
+        let e: view Event = s.events[i]
+        for ms in [bloodsubsync.time.to_millis(spans[i].start), bloodsubsync.time.to_millis(spans[i].end)] {
+            let frame: i64 = std.f64.round_ties_even(ms.to_f64() / 1000.0 * fps).to_i64()
+            out.push("{${std.num.max(frame, 0)}}")
+        }
+        let italic: bool = true
+        let plain: str = ""
+        for r in runs_of(s, e.text, base_look(s, e.style)) {
+            let piece: str = plain_breaks(e.text[r.from..r.to])
+            if !r.look.italic && !bloodsubsync.text.is_blank(piece) { italic = false }
+            plain.push(piece)
+        }
+        if italic { out.push("{Y:i}") }
+        out.push(bloodsubsync.text.replaced(plain, "\n", "|"))
+        out.push("\n")
+    }
+    .Some(out)
+}
+
+/// `[12][34]text`, in tenths of a second.
+priv fn mpl2_line(line: str) -> Option<Counted> {
+    let s: [u8] = line
+    let at: u64 = 0
+    let values: [i64; 2] = [0; 2]
+    for k in 0u64..2 {
+        if at >= s.len() || s[at] != '[' { return .None }
+        let below: bool = at + 1 < s.len() && s[at + 1] == '-'
+        let from: u64 = if below { at + 2 } else { at + 1 }
+        let to: u64 = bloodsubsync.text.skip_digits(s, from)
+        if to == from || to >= s.len() || s[to] != ']' { return .None }
+        let v: i64 = bloodsubsync.text.digits_value(s, from, to)
+        values[k] = if below { -v } else { v }
+        at = to + 1
+    }
+    .Some(Counted { start: values[0], end: values[1], text: at })
+}
+
+priv fn parse_mpl2(text: str) -> Script {
+    let out: Script = Script.new()
+    for line in lines_of(text) {
+        let at: Counted = mpl2_line(line) ?? { continue }
+        let body: str = ""
+        let rest: str = line[at.text..line.len()].clone()
+        for part in rest.split("|") {
+            if body.len() > 0 { body.push("\\N") }
+            let piece: view str = bloodsubsync.text.strip(part)
+            if piece.starts_with("/") {
+                body.push("{\\i1}")
+                body.push(bloodsubsync.text.strip(piece[1..piece.len()]))
+                body.push("{\\i0}")
+            } else {
+                body.push(piece)
+            }
+        }
+        out.push(at.start * 100, at.end * 100, Event { text: body })
+    }
+    out
+}
+
+/// `HH:MM:SS:text`; the format has no end times.
+priv fn tmp_line(line: str) -> Option<Counted> {
+    let s: [u8] = line
+    let stamp: Stamp = short_stamp_at(s, 0)?
+    if stamp.end + 1 >= s.len() || s[stamp.end] != ':' { return .None }
+    .Some(Counted { start: stamp.ms, end: 0, text: stamp.end + 1 })
+}
+
+/// Shows every event for half a second and 67 ms a character of its line, or until the next one.
+priv fn parse_tmp(text: str) -> Script {
+    let out: Script = Script.new()
+    let lines: Vec<str> = lines_of(text)
+    for i in 0..lines.len() {
+        let line: view str = lines[i]
+        let at: Counted = tmp_line(line) ?? { continue }
+        let raw: str = bloodsubsync.text.replaced(line[at.text..line.len()], "|", "\\N")
+        // the line break counts as a character
+        let ended: i64 = if i + 1 < lines.len() || text.ends_with("\n") { 1 } else { 0 }
+        let end: i64 = at.start + 500 + (line.char_count().to_i64() + ended) * 67
+        out.push(at.start, end, Event { text: without_html(tags_to_overrides(raw)) })
+    }
+    for i in 1..out.spans.len() {
+        out.spans[i - 1].end = std.num.min(out.spans[i - 1].end, out.spans[i].start)
+    }
+    out
+}

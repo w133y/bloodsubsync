@@ -1,0 +1,54 @@
+/// Tells how much of the reference has been listened to.
+namespace bloodsubsync.progress
+
+@derive(Copy, Eq, Show)
+pub enum Style {
+    Off,
+    /// A bar on the terminal, nothing when there is none.
+    Bar,
+    /// A line with the percentage on standard output whenever it changes, for the VLC extension.
+    Percent,
+}
+
+@derive(Copy)
+pub struct Meter {
+    priv style: Style
+    /// Seconds in all; without them there is only the count.
+    priv total: Option<f64>
+    priv done: f64
+    /// What was printed last: a percentage, or whole minutes without a total.
+    priv shown: Option<u64>
+}
+
+pub fn Meter.new(style: Style, total: Option<f64>) -> Meter needs { std.sys.Stdio } {
+    let visible: Style = if style == .Bar && !std.sys.Stdio.is_tty(2) { .Off } else { style }
+    Meter { style: visible, total, done: 0.0, shown: .None }
+}
+
+pub fn Meter.advance(mut m: Meter, seconds: f64) needs { std.sys.Stdio } {
+    m.done += seconds
+    if m.style == .Off { return }
+    let step: u64 = if m.total is .Some(t) && t > 0.0 { std.f64.min(m.done * 100.0 / t, 100.0).to_u64() } else { (m.done / 60.0).to_u64() }
+    if m.shown is .Some(s) && s == step { return }
+    m.shown = .Some(step)
+    if m.style == .Percent {
+        if m.total is .Some(_) { std.sys.Stdio.write_out("$step\n") ?? () }
+    } else {
+        std.sys.Stdio.write_err_bytes("\r${bar(step, m.done, m.total)}") ?? ()
+    }
+}
+
+/// Ends the bar's line.
+pub fn Meter.finish(m: Meter) needs { std.sys.Stdio } {
+    if m.style == .Bar && !(m.shown is .None) { std.sys.Stdio.write_err_bytes("\n") ?? () }
+}
+
+pub fn bar(step: u64, done: f64, total: Option<f64>) -> str {
+    let at: str = bloodsubsync.time.clock(done.to_i64() * bloodsubsync.time.SECOND)
+    let whole: f64 = total ?? { return "$at listened to" }
+    let filled: u64 = step * 30 / 100
+    let out: str = ""
+    out.push_u64_pad_start(step, 3, std.text.Char(32))
+    out.push("% |${"#".repeat(filled)}${"-".repeat(30 - filled)}| $at of ${bloodsubsync.time.clock(whole.to_i64() * bloodsubsync.time.SECOND)}")
+    out
+}

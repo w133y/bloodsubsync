@@ -1,0 +1,413 @@
+/// Text in the character sets subtitles come in: UTF, one byte sets and the East Asian two byte ones.
+namespace bloodsubsync.charset
+
+@derive(Copy, Eq)
+pub enum Charset {
+    Ascii,
+    /// `marked`: the text starts with a byte order mark.
+    Utf8 { marked: bool },
+    Utf16 { big: bool, marked: bool },
+    Utf32 { big: bool, marked: bool },
+    /// A row of `SINGLE_BYTE`.
+    Single { index: u64 },
+    Gb18030,
+    Big5,
+    EucKr,
+    ShiftJis,
+    EucJp,
+}
+
+pub enum Error {
+    Unknown { label: str },
+    /// The set has no code for a character of the text.
+    Unencodable { character: str, name: str },
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .Unknown { label } => out.push("unknown encoding: ${label}"),
+            .Unencodable { character, name } => out.push("the character ${bloodsubsync.text.quoted(character)} does not exist in ${name}"),
+        }
+    }
+}
+
+pub const REPLACEMENT: u32 = 0xFFFD
+
+pub fn Charset.name(c: Charset) -> str {
+    match c {
+        .Ascii => "ASCII",
+        .Utf8 { marked } => if marked { "UTF-8-SIG" } else { "UTF-8" },
+        .Utf16 { big, marked } => if marked { "UTF-16" } else if big { "UTF-16BE" } else { "UTF-16LE" },
+        .Utf32 { big, marked } => if marked { "UTF-32" } else if big { "UTF-32BE" } else { "UTF-32LE" },
+        .Single { index } => SINGLE_BYTE[index].name.clone(),
+        .Gb18030 => "GB18030",
+        .Big5 => "BIG5",
+        .EucKr => "CP949",
+        .ShiftJis => "SHIFT_JIS",
+        .EucJp => "EUC-JP",
+    }
+}
+
+/// The set a name such as `utf-8`, `cp1251` or `latin-1` stands for. Case and punctuation are ignored.
+pub fn find(label: str) -> Charset fails { Error } {
+    let key: str = squeezed(label)
+    match key {
+        "ascii" | "usascii" | "646" => return .Ascii,
+        "utf8" | "utf" | "u8" | "cp65001" => return .Utf8 { marked: false },
+        "utf8sig" => return .Utf8 { marked: true },
+        "utf16" | "u16" => return .Utf16 { big: false, marked: true },
+        "utf16le" => return .Utf16 { big: false, marked: false },
+        "utf16be" => return .Utf16 { big: true, marked: false },
+        "utf32" | "u32" => return .Utf32 { big: false, marked: true },
+        "utf32le" => return .Utf32 { big: false, marked: false },
+        "utf32be" => return .Utf32 { big: true, marked: false },
+        "gb18030" | "gb2312" | "gbk" | "cp936" | "ms936" | "936" | "chinese" | "euccn" => return .Gb18030,
+        "big5" | "cp950" | "ms950" | "950" | "big5tw" => return .Big5,
+        "euckr" | "cp949" | "ms949" | "949" | "uhc" | "korean" | "ksc5601" | "ksx1001" => return .EucKr,
+        "shiftjis" | "sjis" | "cp932" | "ms932" | "932" | "windows31j" | "mskanji" => return .ShiftJis,
+        "eucjp" | "ujis" => return .EucJp,
+        _ => {},
+    }
+    let name: str = match key {
+        "latin1" | "latin" | "l1" | "8859" | "cp819" => "ISO-8859-1",
+        "latin2" | "l2" => "ISO-8859-2",
+        "latin3" | "l3" => "ISO-8859-3",
+        "latin4" | "l4" => "ISO-8859-4",
+        "cyrillic" => "ISO-8859-5",
+        "arabic" => "ISO-8859-6",
+        "greek" => "ISO-8859-7",
+        "hebrew" => "ISO-8859-8",
+        "latin5" | "l5" => "ISO-8859-9",
+        "latin6" | "l6" => "ISO-8859-10",
+        "thai" | "iso885911" => "ISO-8859-11",
+        "latin7" | "l7" => "ISO-8859-13",
+        "latin8" | "l8" => "ISO-8859-14",
+        "latin9" | "l9" => "ISO-8859-15",
+        "latin10" | "l10" => "ISO-8859-16",
+        "macroman" => "MACINTOSH",
+        "maclatin2" | "maccenteuro" => "MAC-CENTRALEUROPE",
+        _ => {
+            let digits: str = if key.starts_with("cp") { key[2..key.len()].clone() } else { key.clone() }
+            if digits.starts_with("125") { "WINDOWS-${digits}" } else if bloodsubsync.text.parse_int(digits) is .Some(_) { "IBM${digits}" } else { key.clone() }
+        },
+    }
+    let wanted: str = squeezed(name)
+    for i in 0..SINGLE_BYTE.len() {
+        if squeezed(SINGLE_BYTE[i].name) == wanted { return .Single { index: i } }
+    }
+    fail .Unknown { label: label.clone() }
+}
+
+priv fn squeezed(label: str) -> str {
+    let out: str = ""
+    let bytes: [u8] = std.text.ascii_lower_str(label)
+    for b in bytes {
+        if std.text.is_ascii_alnum(b) { out.push_byte(b) }
+    }
+    out
+}
+
+/// The text behind the bytes. What the set cannot explain becomes U+FFFD, and a byte order mark is left out.
+pub fn decode(data: [u8], c: Charset) -> str {
+    let out: str = std.text.with_capacity(data.len() + data.len() / 2)
+    match c {
+        .Ascii => {
+            for b in data { out.push_scalar(if b < 0x80 { b.to_u32() } else { REPLACEMENT }) }
+        },
+        .Utf8 { marked: _ } => {
+            let from: u64 = if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF { 3 } else { 0 }
+            out = std.text.from_utf8_lossy(data[from..data.len()])
+        },
+        .Utf16 { big, marked } => decode_utf16(data, big, marked, mut out),
+        .Utf32 { big, marked } => decode_utf32(data, big, marked, mut out),
+        .Single { index } => {
+            let high: Vec<u32> = high_half(index)
+            for b in data { out.push_scalar(if b < 0x80 { b.to_u32() } else { high[b.to_u64() - 128] }) }
+        },
+        _ => {
+            let w: Wide = Wide.new(c)
+            let at: u64 = 0
+            while at < data.len() {
+                let s: Step = w.step(data, at)
+                out.push_scalar(s.scalar)
+                at += s.len
+            }
+        },
+    }
+    out
+}
+
+/// The characters of the bytes 0x80 to 0xFF.
+pub fn high_half(index: u64) -> Vec<u32> {
+    let given: Vec<u32> = scalars(SINGLE_BYTE[index].high)
+    if given.len() == 128 { return given }
+    let out: Vec<u32> = Vec.from_fn(32, { i => 128 + i.to_u32() })
+    for c in given { out.push(c) }
+    out
+}
+
+pub fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len() {
+        out.push(std.text.scalar_at(s, at))
+        at += std.text.scalar_len(s.byte(at))
+    }
+    out
+}
+
+priv fn unit(data: [u8], at: u64, big: bool) -> u32 {
+    if big { data[at].to_u32() * 256 + data[at + 1].to_u32() } else { data[at + 1].to_u32() * 256 + data[at].to_u32() }
+}
+
+priv fn decode_utf16(data: [u8], big: bool, marked: bool, mut out: str) {
+    let order: bool = big
+    let at: u64 = 0
+    if data.len() >= 2 {
+        if unit(data, 0, big) == 0xFEFF {
+            at = 2
+        } else if marked && unit(data, 0, !big) == 0xFEFF {
+            order = !big
+            at = 2
+        }
+    }
+    while at + 2 <= data.len() {
+        let u: u32 = unit(data, at, order)
+        at += 2
+        if u < 0xD800 || u > 0xDFFF {
+            out.push_scalar(u)
+            continue
+        }
+        let low: u32 = if u < 0xDC00 && at + 2 <= data.len() { unit(data, at, order) } else { 0 }
+        if low >= 0xDC00 && low <= 0xDFFF {
+            out.push_scalar(0x10000 + (u - 0xD800) * 1024 + (low - 0xDC00))
+            at += 2
+        } else {
+            out.push_scalar(REPLACEMENT)
+        }
+    }
+    if at < data.len() { out.push_scalar(REPLACEMENT) }
+}
+
+priv fn decode_utf32(data: [u8], big: bool, marked: bool, mut out: str) {
+    let order: bool = big
+    let at: u64 = 0
+    if data.len() >= 4 {
+        if quad(data, 0, big) == 0xFEFF {
+            at = 4
+        } else if marked && quad(data, 0, !big) == 0xFEFF {
+            order = !big
+            at = 4
+        }
+    }
+    while at + 4 <= data.len() {
+        let u: u64 = quad(data, at, order)
+        out.push_scalar(if u > 0x10FFFF || (u >= 0xD800 && u <= 0xDFFF) { REPLACEMENT } else { u.to_u32() })
+        at += 4
+    }
+    if at < data.len() { out.push_scalar(REPLACEMENT) }
+}
+
+priv fn quad(data: [u8], at: u64, big: bool) -> u64 {
+    let first: u64 = unit(data, at, big).to_u64()
+    let second: u64 = unit(data, at + 2, big).to_u64()
+    if big { first * 65536 + second } else { second * 65536 + first }
+}
+
+/// The bytes of the text in the set.
+pub fn encode(text: str, c: Charset) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    match c {
+        .Utf8 { marked } => {
+            if marked { out.push_bytes([0xEF, 0xBB, 0xBF]) }
+            out.push_bytes(text)
+        },
+        .Utf16 { big, marked } => {
+            if marked { push_unit(mut out, 0xFEFF, big) }
+            for s in scalars(text) {
+                if s < 0x10000 {
+                    push_unit(mut out, s, big)
+                } else {
+                    push_unit(mut out, 0xD800 + (s - 0x10000) / 1024, big)
+                    push_unit(mut out, 0xDC00 + (s - 0x10000) % 1024, big)
+                }
+            }
+        },
+        .Utf32 { big, marked } => {
+            if marked { push_quad(mut out, 0xFEFF, big) }
+            for s in scalars(text) { push_quad(mut out, s, big) }
+        },
+        _ => {
+            let codes: Vec<u16> = codes_of(c)
+            for s in scalars(text) {
+                if s < 0x80 {
+                    out.push(s.to_u8())
+                } else if s < 0x10000 && codes[s.to_u64()] != 0 {
+                    let code: u16 = codes[s.to_u64()]
+                    if code > 0xFF { out.push((code / 256).to_u8()) }
+                    out.push((code % 256).to_u8())
+                } else if c == .Gb18030 {
+                    push_four(mut out, s)
+                } else {
+                    fail .Unencodable { character: std.text.from_scalar(s), name: c.name() }
+                }
+            }
+        },
+    }
+    out
+}
+
+priv fn push_unit(mut out: Vec<u8>, u: u32, big: bool) {
+    let high: u8 = (u / 256).to_u8()
+    let low: u8 = (u % 256).to_u8()
+    out.push(if big { high } else { low })
+    out.push(if big { low } else { high })
+}
+
+priv fn push_quad(mut out: Vec<u8>, u: u32, big: bool) {
+    push_unit(mut out, if big { u / 65536 } else { u % 65536 }, big)
+    push_unit(mut out, if big { u % 65536 } else { u / 65536 }, big)
+}
+
+/// The code of every character below U+10000 in a one or two byte set, 0 where it has none.
+priv fn codes_of(c: Charset) -> Vec<u16> {
+    let codes: Vec<u16> = Vec.filled(65536, 0)
+    if c is .Single { index } {
+        let code: u16 = 128
+        for s in high_half(index) {
+            if s != REPLACEMENT && codes[s.to_u64()] == 0 { codes[s.to_u64()] = code }
+            code += 1
+        }
+        return codes
+    }
+    if c == .Ascii { return codes }
+    let w: Wide = Wide.new(c)
+    // The rows NEC and IBM added to JIS X 0208 repeat each other: Windows writes the IBM ones.
+    for late in [false, true] {
+        for lead in 0x80..0x100 {
+            let repeated: bool = c == .ShiftJis && (lead == 0xED || lead == 0xEE)
+            if repeated != late { continue }
+            let alone: Step = w.step([lead.to_u8()], 0)
+            if alone.scalar != REPLACEMENT { codes[alone.scalar.to_u64()] = lead.to_u16() }
+            for trail in 0x40..0x100 {
+                let s: Step = w.step([lead.to_u8(), trail.to_u8()], 0)
+                if s.len == 2 && s.scalar != REPLACEMENT && codes[s.scalar.to_u64()] == 0 { codes[s.scalar.to_u64()] = (lead * 256 + trail).to_u16() }
+            }
+        }
+    }
+    codes
+}
+
+priv fn push_four(mut out: Vec<u8>, s: u32) {
+    let number: u32 = 189000 + s - 0x10000
+    if s < 0x10000 {
+        for (code, first) in GB18030_RUNS {
+            if first <= s { number = code + s - first }
+        }
+    }
+    out.push(0x81 + (number / 12600).to_u8())
+    out.push(0x30 + (number / 1260 % 10).to_u8())
+    out.push(0x81 + (number / 10 % 126).to_u8())
+    out.push(0x30 + (number % 10).to_u8())
+}
+
+@derive(Copy)
+pub struct Step {
+    pub scalar: u32
+    /// How many bytes the character takes, at least 1.
+    pub len: u64
+}
+
+/// The tables of an East Asian set, unpacked.
+pub struct Wide {
+    priv set: Charset
+    priv rows: Vec<Vec<u32>>
+    /// The Hangul that KS X 1001 lacks, which code page 949 keeps in order.
+    priv hangul: Vec<u32>
+}
+
+pub fn Wide.new(c: Charset) -> Wide {
+    let table: [str] = match c {
+        .Gb18030 => GBK[0..GBK.len()],
+        .Big5 => BIG5[0..BIG5.len()],
+        .EucKr => KSX1001[0..KSX1001.len()],
+        _ => JIS[0..JIS.len()],
+    }
+    let w: Wide = Wide { set: c, rows: Vec.from_fn(table.len(), { i => scalars(table[i]) }), hangul: [] }
+    if c == .EucKr {
+        let known: Vec<bool> = Vec.filled(65536, false)
+        for row in w.rows {
+            for s in row { known[s.to_u64()] = true }
+        }
+        for s in 0xAC00..0xD7A4 {
+            if !known[s] { w.hangul.push(s.to_u32()) }
+        }
+    }
+    w
+}
+
+/// The character at `at`, U+FFFD if there is none.
+pub fn Wide.step(w: Wide, data: [u8], at: u64) -> Step {
+    let bad: Step = Step { scalar: REPLACEMENT, len: 1 }
+    let lead: u64 = data[at].to_u64()
+    if lead < 0x80 { return Step { scalar: data[at].to_u32(), len: 1 } }
+    if w.set == .ShiftJis && lead >= 0xA1 && lead <= 0xDF { return Step { scalar: 0xFF61 + (lead - 0xA1).to_u32(), len: 1 } }
+    if at + 1 >= data.len() { return bad }
+    let trail: u64 = data[at + 1].to_u64()
+    let found: Option<u32> = match w.set {
+        .Gb18030 => {
+            if lead == 0x80 || lead == 0xFF { return bad }
+            if trail >= 0x30 && trail <= 0x39 { return four(data, at) }
+            w.cell(lead - 0x81, column(trail, 0x80))
+        },
+        .Big5 => if lead < 0xA1 { .None } else { w.cell(lead - 0xA1, if trail >= 0xA1 { .Some(trail - 0xA1 + 63) } else if trail < 0x7F { column(trail, 0x80) } else { .None }) },
+        .EucKr => if lead >= 0xA1 && trail >= 0xA1 { w.cell(lead - 0xA1, .Some(trail - 0xA1)) } else { w.extra_hangul(lead, trail) },
+        .ShiftJis => if lead == 0x80 || lead == 0xA0 || lead > 0xFC { .None } else { w.cell(if lead < 0xA0 { lead - 0x81 } else { lead - 0xC1 }, column(trail, 0x80)) },
+        _ => {
+            if lead == 0x8E && trail >= 0xA1 && trail <= 0xDF { return Step { scalar: 0xFF61 + (trail - 0xA1).to_u32(), len: 2 } }
+            if lead < 0xA1 || trail < 0xA1 || trail == 0xFF { .None } else { w.cell((lead - 0xA1) / 2, .Some(trail - 0xA1 + (lead - 0xA1) % 2 * 94)) }
+        },
+    }
+    if found is .Some(s) && s != REPLACEMENT { return Step { scalar: s, len: 2 } }
+    // An ASCII byte after a broken lead byte stands for itself.
+    Step { scalar: REPLACEMENT, len: if trail < 0x80 { 1 } else { 2 } }
+}
+
+/// The column of a trail byte in rows that go from 0x40 to 0x7E and on from `second`.
+priv fn column(trail: u64, second: u64) -> Option<u64> {
+    if trail >= 0x40 && trail <= 0x7E { return .Some(trail - 0x40) }
+    if trail >= second { return .Some(trail - second + 63) }
+    .None
+}
+
+priv fn Wide.cell(w: Wide, row: u64, col: Option<u64>) -> Option<u32> {
+    let at: u64 = col?
+    if row < w.rows.len() && at < w.rows[row].len() { return .Some(w.rows[row][at]) }
+    .None
+}
+
+priv fn Wide.extra_hangul(w: Wide, lead: u64, trail: u64) -> Option<u32> {
+    if lead < 0x81 { return .None }
+    let col: u64 = if trail >= 0x41 && trail <= 0x5A { trail - 0x41 } else if trail >= 0x61 && trail <= 0x7A { trail - 0x61 + 26 } else if trail >= 0x81 && trail < 0xFF { trail - 0x81 + 52 } else { return .None }
+    let at: u64 = if lead < 0xA1 { (lead - 0x81) * 178 + col } else { 32 * 178 + (lead - 0xA1) * 84 + col }
+    if at < w.hangul.len() { return .Some(w.hangul[at]) }
+    .None
+}
+
+/// A four byte code of GB18030.
+priv fn four(data: [u8], at: u64) -> Step {
+    let bad: Step = Step { scalar: REPLACEMENT, len: 1 }
+    if at + 4 > data.len() || data[at + 2] < 0x81 || data[at + 2] == 0xFF || data[at + 3] < 0x30 || data[at + 3] > 0x39 { return bad }
+    let number: u32 = ((data[at].to_u32() - 0x81) * 10 + data[at + 1].to_u32() - 0x30) * 1260 + (data[at + 2].to_u32() - 0x81) * 10 + data[at + 3].to_u32() - 0x30
+    if number >= 189000 {
+        let s: u32 = number - 189000 + 0x10000
+        return if s <= 0x10FFFF { Step { scalar: s, len: 4 } } else { bad }
+    }
+    if number >= 39420 { return bad }
+    let s: u32 = 0
+    for (code, first) in GB18030_RUNS {
+        if code <= number { s = first + number - code }
+    }
+    Step { scalar: s, len: 4 }
+}

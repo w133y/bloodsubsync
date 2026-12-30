@@ -1,0 +1,36 @@
+namespace bloodsubsync.align
+
+/// Speech in irregular stretches, so that only one offset fits.
+priv fn pattern(length: u64, shift: u64) -> Vec<f64> {
+    Vec.from_fn(length, { i => if i >= shift && ((i - shift) / 7 * ((i - shift) / 7) % 11) < 5 && i - shift < 700 { 1.0 } else { 0.0 } })
+}
+
+test "the offset is what has to be added to the subtitles" {
+    let r: Reference = Reference.new(pattern(1000, 120))
+    let found: Vec<Match> = r.matches([pattern(1000, 50), pattern(1000, 150)], 300)?
+    assert found[0].offset == 70
+    assert found[1].offset == -30
+    assert found[0].score > 0.0
+}
+
+test "an offset out of reach is not found" {
+    let r: Reference = Reference.new(pattern(1000, 200))
+    let found: Vec<Match> = r.matches([pattern(1000, 0)], 100)?
+    assert std.i64.abs(found[0].offset) <= 100
+}
+
+test "a signal without samples cannot be aligned" {
+    let r: Reference = Reference.new([])
+    assert (try r.matches([pattern(10, 0)], 5)) is .Err(_)
+}
+
+test "golden-section search closes in on the lowest value" {
+    let g: Golden = Golden.new(0.9, 1.1, 1e-4)
+    let last: f64 = 0.0
+    loop {
+        let x: f64 = g.probe() ?? { break }
+        last = x
+        g.tell((x - 0.96) * (x - 0.96))
+    }
+    assert std.f64.abs(last - 0.96) < 1e-3
+}

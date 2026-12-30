@@ -1,0 +1,23 @@
+namespace bloodsubsync.media
+
+test "segments are spread evenly" {
+    assert segment_starts(600.0, Sampling { segments: 4 }) == [0, 180, 360, 540]
+    assert segment_starts(600.0, Sampling { segments: 3, skip_edges: true }) == [30, 255, 480]
+    assert segment_starts(45.0, Sampling {}) == [0]
+    assert segment_starts(100.0, Sampling { segments: 1000 }).len() == 41
+}
+
+test "ffmpeg is told which stretch and which track" {
+    let s: Source = Source { path: "a.mkv", start_seconds: 90, max_seconds: .Some(12.5), stream: .Some("0:a:1") }
+    assert s.window() == ["-ss", "0:01:30", "-t", "0:00:12.500000"]
+    assert s.track() == ["-map", "0:a:1"]
+    let plain: Source = Source { path: "a.mkv", stream: .Some("0:s:1") }
+    assert plain.window().len() == 0
+    assert plain.track().len() == 0
+}
+
+test "a transcript becomes a signal" provide { std.Log.Null } {
+    let (signal, last) = transcript_signal("1\n00:00:01,000 --> 00:00:02,000\nHello\n\n", 0) ?? { ([], 0) }
+    assert signal[99] == 0.0 && signal[100] == 1.0
+    assert last == 2 * bloodsubsync.time.SECOND
+}

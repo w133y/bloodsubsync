@@ -1,0 +1,34 @@
+/// The expected values are those of Python 3.12.
+namespace bloodsubsync.text
+
+test "strip takes the white space of every script" {
+    assert strip("\u{3000} a b\u{A0}\r\n") == "a b"
+    assert strip(" \t ") == ""
+    assert is_blank("\u{2003}\n")
+}
+
+test "numbers are read as Python reads them" {
+    assert parse_float(" 1e3 ") == .Some(1000.0)
+    assert parse_float("-7.35") == .Some(-7.35)
+    assert parse_float("1,5") is .None
+    assert parse_int(" 42 ") == .Some(42)
+    assert parse_int("4.2") is .None
+}
+
+test "floats are written as Python writes them" {
+    assert float_repr(34006.0) == "34006.0"
+    assert float_repr(0.1) == "0.1"
+    assert float_repr(1e22) == "1e+22"
+    assert float_repr(-0.00001) == "-1e-05"
+    assert fixed(2.5, 0) == "2"
+    assert fixed(1.0005, 3) == "1.000"
+}
+
+test "quoted picks the quotes and escapes control characters" {
+    assert quoted("it's") == "\"it's\""
+    assert quoted("a\nb") == "'a\\nb'"
+}
+
+test "replaced replaces every occurrence" {
+    assert replaced("a,b,,c", ",", "--") == "a--b----c"
+}

@@ -1,0 +1,31 @@
+namespace bloodsubsync.srt
+
+priv fn texts(p: Parsed) -> str { std.text.join(Vec.from_fn(p.cues.len(), { i => p.cues[i].text.clone() }), "|") }
+
+test "a plain file is read and written back as it was" provide { std.Log.Null } {
+    let file: str = "1\n00:00:01,000 --> 00:00:02,500\nHello\nthere\n\n2\n00:00:03,000 --> 00:00:04,000 X1:10\n<i>Bye</i>\n\n"
+    let p: Parsed = parse(file, true)?
+    assert texts(p) == "Hello\nthere|<i>Bye</i>"
+    assert p.spans[0] == bloodsubsync.time.Span { start: 1_000_000, end: 2_500_000 }
+    assert p.cues[1].proprietary == "X1:10"
+    assert compose(p.cues, p.spans) == file
+}
+
+test "sloppy files are read as well" provide { std.Log.Null } {
+    let p: Parsed = parse("00:00:01.000 --> 00:00:02：500\nno number\n2\n00:00:03,000 --> 00:00:04,000\nno blank line", false)?
+    assert texts(p) == "no number|no blank line"
+    assert p.cues[0].index is .None
+    assert p.spans[0].end == 2_500_000
+}
+
+test "stray text is refused only when strict" provide { std.Log.Null } {
+    let file: str = "junk\n\n1\n00:00:01,000 --> 00:00:02,000\nHello\n\n"
+    assert parse(file, false)?.cues.len() == 1
+    assert (try parse(file, true)) is .Err(_)
+}
+
+test "writing sorts, renumbers and leaves out cues nobody could see" provide { std.Log.Null } {
+    let p: Parsed = parse("7\n00:00:05,000 --> 00:00:06,000\nlast\n\n8\n00:00:01,000 --> 00:00:02,000\nfirst\n\n9\n00:00:03,000 --> 00:00:03,000\nno time\n\n", false)?
+    let out: str = compose(p.cues, p.spans)
+    assert out == "1\n00:00:01,000 --> 00:00:02,000\nfirst\n\n2\n00:00:05,000 --> 00:00:06,000\nlast\n\n"
+}

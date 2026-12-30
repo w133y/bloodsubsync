@@ -1,0 +1,12 @@
+namespace bloodsubsync.whisper
+
+test "models for English only are asked for English" {
+    assert language_of(Options { weights: "/m/ggml-base.en.bin" }) == "en"
+    assert language_of(Options { weights: "/m/ggml-base.bin" }) == "auto"
+    assert language_of(Options { weights: "/m/ggml-base.en.bin", language: .Some("uk") }) == "uk"
+}
+
+test "options may override all but what the program relies on" provide { std.Log.Null } {
+    let o: Options = Options { weights: "C:\\m.bin", extra: .Some("queue=3:format=json:junk:max_len=10") }
+    assert filter(o, "/tmp/it's.srt") == "whisper=model=C\\:\\\\m.bin:language=auto:queue=3:max_len=10:format=srt:destination=/tmp/it\\'s.srt"
+}

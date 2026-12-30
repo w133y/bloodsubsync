@@ -1,0 +1,130 @@
+/// Speech signals saved in NumPy's formats: `.npz` archives with an array called `speech`, and bare
+/// `.npy` arrays.
+namespace bloodsubsync.npz
+
+priv const MAGIC: [u8; 6] = [0x93, 'N', 'U', 'M', 'P', 'Y']
+
+/// No signal comes near this many bytes.
+priv const MAX_BYTES: u64 = 1_073_741_824
+
+pub enum Error {
+    /// Not a readable archive.
+    BadArchive { why: str },
+    /// The archive holds other arrays only.
+    NoSpeech { found: str },
+    BadArray,
+    /// The array holds something other than plain numbers.
+    BadType { descr: str },
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .BadArchive { why } => out.push("cannot read the serialized speech: $why"),
+            .NoSpeech { found } => out.push("could not find \"speech\" array in serialized file; only contains: $found"),
+            .BadArray => out.push("cannot read the serialized speech: not a one-dimensional NumPy array"),
+            .BadType { descr } => out.push("cannot read the serialized speech: unsupported array type $descr"),
+        }
+    }
+}
+
+/// Reads the signal from the bytes of an `.npz` or `.npy` file.
+pub fn read(data: [u8]) -> Vec<f64> fails { Error } {
+    if is_array(data) { return read_array(data)? }
+    let options: zip.Options = zip.Options {
+        max_archive_bytes: MAX_BYTES, max_entry_bytes: MAX_BYTES, max_inflated_bytes: MAX_BYTES, max_inflate_bytes: MAX_BYTES,
+    }
+    let archive: zip.Archive = zip.Archive.from_bytes_with(data, options) catch { e => fail .BadArchive { why: "$e" } }
+    if archive.find("speech.npy") is .None {
+        let found: str = ""
+        for entry in archive.entries() {
+            if found.len() > 0 { found.push(", ") }
+            found.push(entry.path)
+        }
+        fail .NoSpeech { found }
+    }
+    let array: Vec<u8> = archive.bytes("speech.npy", options) catch { e => fail .BadArchive { why: "$e" } }
+    read_array(array)?
+}
+
+priv fn is_array(data: [u8]) -> bool {
+    if data.len() < 12 { return false }
+    for i in 0u64..6 {
+        if data[i] != MAGIC[i] { return false }
+    }
+    true
+}
+
+/// What stands between the quotes after `key` in the header's Python dict.
+priv fn quoted_after(header: str, key: str) -> Option<str> {
+    let at: u64 = header.find(key) ?? { return .None }
+    let open: u64 = header.find_from("'", at + key.len()) ?? { return .None }
+    let close: u64 = header.find_from("'", open + 1) ?? { return .None }
+    .Some(header[open + 1..close].clone())
+}
+
+/// The length in `'shape': (123,)`.
+priv fn shape_of(header: str) -> Option<u64> {
+    let at: u64 = header.find("'shape'") ?? { return .None }
+    let open: u64 = header.find_from("(", at) ?? { return .None }
+    let close: u64 = header.find_from(")", open) ?? { return .None }
+    let inside: view str = header[open + 1..close]
+    let end: u64 = bloodsubsync.text.skip_digits(inside, 0)
+    if end == 0 || bloodsubsync.text.strip(inside[end..inside.len()]) != "," { return .None }
+    try std.num.parse_u64(inside[0..end])
+}
+
+priv fn read_array(data: [u8]) -> Vec<f64> fails { Error } {
+    if !is_array(data) { fail .BadArray }
+    // version 1 has a two byte header length, later ones four
+    let wide: bool = data[6] > 1
+    let from: u64 = if wide { 12 } else { 10 }
+    let length: u64 = data[8].to_u64() | (data[9].to_u64() << 8)
+    if wide { length = length | (data[10].to_u64() << 16) | (data[11].to_u64() << 24) }
+    if data.len() - from < length { fail .BadArray }
+    let header: str = std.text.from_utf8_lossy(data[from..from + length])
+    let descr: str = quoted_after(header, "'descr':") ?? { fail .BadArray }
+    let n: u64 = shape_of(header) ?? { fail .BadArray }
+    let body: [u8] = data[from + length..data.len()]
+    let width: u64 = match descr {
+        "<f8" | "<i8" | "<u8" => 8,
+        "<f4" | "<i4" | "<u4" => 4,
+        "<i2" | "<u2" => 2,
+        "|b1" | "|i1" | "|u1" => 1,
+        _ => fail .BadType { descr: descr.clone() },
+    }
+    if n > body.len() / width { fail .BadArray }
+    let out: Vec<f64> = []
+    for i in 0..n {
+        let raw: u64 = 0
+        for k in 0..width { raw = raw | (body[i * width + k].to_u64() << (8 * k)) }
+        out.push(match descr {
+            "<f8" => std.f64.from_bits(raw),
+            "<f4" => std.f32.from_bits(raw.to_u32()).to_f64(),
+            "<i8" => raw.to_i64().to_f64(),
+            "<i4" => raw.to_i32().to_f64(),
+            "<i2" => raw.to_i16().to_f64(),
+            "|i1" => raw.to_i8().to_f64(),
+            _ => raw.to_f64(),
+        })
+    }
+    out
+}
+
+/// An `.npz` file with `signal` as its `speech` array, the way `numpy.savez_compressed` writes it.
+pub fn write(signal: [f64]) -> Vec<u8> fails { Error } {
+    let header: str = "{'descr': '<f8', 'fortran_order': False, 'shape': (${signal.len()},), }"
+    // the data starts at a multiple of 64 bytes, right after a line break
+    while (10 + header.len() + 1) % 64 != 0 { header.push(" ") }
+    header.push("\n")
+    let array: std.bytes.Bytes = std.bytes.Bytes.new()
+    array.push_bytes(MAGIC)
+    array.push_byte(1)
+    array.push_byte(0)
+    array.push_u16_le(header.len().to_u16())
+    array.push_str(header)
+    for x in signal { array.push_u64_le(std.f64.to_bits(x)) }
+    let archive: zip.Archive = zip.Archive.new()
+    archive.put("speech.npy", array.view_of(), .Deflated) catch { e => fail .BadArchive { why: "$e" } }
+    archive.to_bytes()
+}

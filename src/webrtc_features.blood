@@ -1,0 +1,146 @@
+/// Splits an 8 kHz window into six frequency bands and measures the log energy of each.
+namespace bloodsubsync.webrtc
+
+/// Frequency bands the detector looks at.
+priv const BANDS: u64 = 6
+
+/// A frame whose total energy stays at or under this carries no signal worth judging.
+priv const MIN_ENERGY: i32 = 10
+
+/// `160 * log10(2)` in Q9.
+priv const LOG_CONST: i32 = 24660
+
+@derive(Copy)
+pub struct FilterBank {
+    priv upper: [i32; 5] = [0; 5]
+    priv lower: [i32; 5] = [0; 5]
+    priv high_pass: [i32; 4] = [0; 4]
+}
+
+/// What one window looks like to the classifier.
+@derive(Copy)
+pub struct Features {
+    priv band: [i32; 6] = [0; 6]
+    priv total: i32 = 0
+}
+
+/// All-pass filters every second sample of `x`, starting at `first`.
+@overflow(wrap)
+priv fn all_pass(x: [i32], first: u64, count: u64, coef: i32, mut state: i32, mut out: [i32]) {
+    let s: i32 = state << 16
+    for i in 0..count {
+        let v: i32 = x[first + 2 * i]
+        let y: i32 = s16((s + coef * v) >> 16)
+        out[i] = y
+        s = ((v << 14) - coef * y) * 2
+    }
+    state = s16(s >> 16)
+}
+
+/// Splits `count` samples into the upper and lower half of their spectrum, `count / 2` of each.
+@overflow(wrap)
+priv fn FilterBank.split(mut f: FilterBank, stage: u64, x: [i32], count: u64, mut high: [i32], mut low: [i32]) {
+    let half: u64 = count / 2
+    all_pass(x, 0, half, 20972, mut f.upper[stage], mut high)
+    all_pass(x, 1, half, 5571, mut f.lower[stage], mut low)
+    for i in 0..half {
+        let h: i32 = high[i]
+        high[i] = s16(h - low[i])
+        low[i] = s16(low[i] + h)
+    }
+}
+
+/// Removes what lies under 80 Hz from the lowest band.
+@overflow(wrap)
+priv fn FilterBank.drop_rumble(mut f: FilterBank, x: [i32], count: u64, mut out: [i32]) {
+    for i in 0..count {
+        let zeros: i32 = 6631 * x[i] - 13262 * f.high_pass[0] + 6631 * f.high_pass[1]
+        f.high_pass[1] = f.high_pass[0]
+        f.high_pass[0] = x[i]
+        let y: i32 = s16((zeros + 7756 * f.high_pass[2] - 5620 * f.high_pass[3]) >> 14)
+        f.high_pass[3] = f.high_pass[2]
+        f.high_pass[2] = y
+        out[i] = y
+    }
+}
+
+/// Bits `x` can shift left before its sign bit changes, `0` for zero.
+@inline
+priv fn norm_i32(x: i32) -> i32 {
+    if x == 0 {
+        0
+    } else {
+        let bits: u32 = if x < 0 { (~x).to_u32() } else { x.to_u32() }
+        bits.leading_zeros().to_i32() - 1
+    }
+}
+
+/// The energy of `x` in dB (Q4), raised by `offset`; also feeds the frame's rough total energy.
+@overflow(wrap)
+priv fn log_energy(x: [i32], count: u64, offset: i32, mut total: i32) -> i32 {
+    let peak: i32 = -1
+    for i in 0..count {
+        let v: i32 = x[i]
+        let size: i32 = if v > 0 { v } else { s16(-v) }
+        if size > peak {
+            peak = size
+        }
+    }
+    let width: i32 = 32 - count.to_u32().leading_zeros().to_i32()
+    let room: i32 = norm_i32(peak * peak)
+    let scale: i32 = if peak == 0 || room > width { 0 } else { width - room }
+    let sum: i32 = 0
+    for i in 0..count {
+        sum += (x[i] * x[i]) >> scale
+    }
+    if sum == 0 {
+        return offset
+    }
+    let energy: u32 = sum.to_u32()
+    let fit: i32 = 17 - energy.leading_zeros().to_i32()
+    let shifts: i32 = scale + fit
+    if fit < 0 {
+        energy = energy << (-fit).to_u32()
+    } else {
+        energy = energy >> fit.to_u32()
+    }
+    let log2: i32 = 14336 + ((energy & 0x3FFF) >> 4).to_i32()
+    let db: i32 = s16(((LOG_CONST * log2) >> 19) + ((shifts * LOG_CONST) >> 9))
+    if db < 0 {
+        db = 0
+    }
+    if total <= MIN_ENERGY {
+        if shifts >= 0 {
+            total = s16(total + MIN_ENERGY + 1)
+        } else {
+            total = s16(total + s16((energy >> (-shifts).to_u32()).to_i32()))
+        }
+    }
+    s16(db + offset)
+}
+
+pub fn FilterBank.measure(mut f: FilterBank, x: [i32; 80]) -> Features {
+    let r: Features = Features {}
+    let high: [i32; 40] = [0; 40]
+    let low: [i32; 40] = [0; 40]
+    let top: [i32; 20] = [0; 20]
+    let bottom: [i32; 20] = [0; 20]
+    // 2-4 kHz and 0-2 kHz
+    f.split(0, x, 80, mut high, mut low)
+    f.split(1, high, 40, mut top, mut bottom)
+    r.band[5] = log_energy(top, 20, 176, mut r.total)
+    r.band[4] = log_energy(bottom, 20, 176, mut r.total)
+    // 1-2 kHz and 0-1 kHz
+    f.split(2, low, 40, mut top, mut bottom)
+    r.band[3] = log_energy(top, 20, 176, mut r.total)
+    // 500-1000 Hz and 0-500 Hz
+    f.split(3, bottom, 20, mut high, mut low)
+    r.band[2] = log_energy(high, 10, 272, mut r.total)
+    // 250-500 Hz and 0-250 Hz
+    f.split(4, low, 10, mut top, mut bottom)
+    r.band[1] = log_energy(top, 5, 368, mut r.total)
+    // 80-250 Hz
+    f.drop_rumble(bottom, 5, mut high)
+    r.band[0] = log_energy(high, 5, 368, mut r.total)
+    r
+}

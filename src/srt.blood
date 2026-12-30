@@ -1,0 +1,256 @@
+/// SubRip files, read as tolerantly as Python's `srt` library reads them: full-width separators,
+/// missing indexes, missing or extra blank lines and stray text between cues are all accepted.
+namespace bloodsubsync.srt
+
+pub struct Cue {
+    pub index: Option<i64>
+    /// Whatever followed the timestamps on their line.
+    pub proprietary: str
+    pub text: str
+}
+
+pub struct Parsed {
+    /// One span for every cue, in file order.
+    pub spans: Vec<bloodsubsync.time.Span>
+    pub cues: Vec<Cue>
+}
+
+/// Text that belongs to no cue, met while parsing strictly.
+pub struct Unparseable {
+    pub expected: u64
+    pub found: u64
+    pub text: str
+}
+
+impl std.Show for Unparseable {
+    fn show(e: Unparseable, mut out: str) {
+        out.push("Expected contiguous start of match or end of input at char ${e.expected}, but started at char ${e.found} (unmatched content: ${bloodsubsync.text.quoted(e.text)})")
+    }
+}
+
+/// Bytes taken by one of `,.:，．。：` at `at`, 0 when there is none.
+priv fn separator_width(s: [u8], at: u64) -> u64 {
+    if at >= s.len() { return 0 }
+    let b: u8 = s[at]
+    if b == ',' || b == '.' || b == ':' { return 1 }
+    if at + 2 >= s.len() { return 0 }
+    let c: u8 = s[at + 1]
+    let d: u8 = s[at + 2]
+    let wide: bool = (b == 0xEF && c == 0xBC && (d == 0x8C || d == 0x8E || d == 0x9A)) || (b == 0xE3 && c == 0x80 && d == 0x82)
+    if wide { 3 } else { 0 }
+}
+
+@derive(Copy)
+priv struct Stamp {
+    priv us: i64
+    priv end: u64
+}
+
+/// `H:M:S,mmm` at `at`. The milliseconds are a plain number: `,5` is five of them.
+priv fn stamp_at(s: [u8], at: u64) -> Option<Stamp> {
+    let fields: [i64; 3] = [0; 3]
+    let i: u64 = at
+    for k in 0u64..3 {
+        let end: u64 = bloodsubsync.text.skip_digits(s, i)
+        if end == i { return .None }
+        fields[k] = bloodsubsync.text.digits_value(s, i, end)
+        i = end
+        let w: u64 = separator_width(s, i)
+        if w == 0 && k < 2 { return .None }
+        i += w
+    }
+    let end: u64 = bloodsubsync.text.skip_digits(s, i)
+    let ms: i64 = bloodsubsync.text.digits_value(s, i, end)
+    .Some(Stamp { us: ((fields[0] * 60 + fields[1]) * 60 + fields[2]) * bloodsubsync.time.SECOND + ms * bloodsubsync.time.MILLISECOND, end })
+}
+
+@derive(Copy)
+priv struct IndexLine {
+    priv index: i64
+    priv after: u64
+}
+
+/// A cue number (`12`, `-3`, `4.5`) at `at` that ends its line, and where the next text starts.
+priv fn index_line(s: [u8], at: u64) -> Option<IndexLine> {
+    let below: bool = at < s.len() && s[at] == '-'
+    let from: u64 = if below { at + 1 } else { at }
+    let whole: u64 = bloodsubsync.text.skip_digits(s, from)
+    if whole == from { return .None }
+    let end: u64 = whole
+    if end < s.len() && s[end] == '.' { end = bloodsubsync.text.skip_digits(s, end + 1) }
+    let after: u64 = bloodsubsync.text.skip_space(s, end)
+    if after == end || s[after - 1] != '\n' { return .None }
+    let value: i64 = bloodsubsync.text.digits_value(s, from, whole)
+    .Some(IndexLine { index: if below { -value } else { value }, after })
+}
+
+/// Length of the line break at `at`, 0 when there is none.
+@inline
+priv fn break_width(s: [u8], at: u64) -> u64 {
+    if at < s.len() && s[at] == '\n' { 1 } else if at + 1 < s.len() && s[at] == '\r' && s[at + 1] == '\n' { 2 } else { 0 }
+}
+
+@derive(Copy)
+priv struct Header {
+    priv index: Option<i64>
+    priv span: bloodsubsync.time.Span
+    /// Where the proprietary text starts and ends.
+    priv extra: u64
+    priv extra_end: u64
+    /// Where the content starts.
+    priv body: u64
+}
+
+/// The line `start --> end extra` at `at`.
+priv fn times_line(s: [u8], at: u64, index: Option<i64>) -> Option<Header> {
+    let n: u64 = s.len()
+    let start: Stamp = stamp_at(s, at) ?? { return .None }
+    let i: u64 = skip_blanks(s, start.end)
+    // `-->`, `- >` and the like
+    if i + 1 >= n || s[i] != '-' || (s[i + 1] != '-' && s[i + 1] != ' ') { return .None }
+    i = skip_blanks(s, i + 2)
+    if i >= n || s[i] != '>' { return .None }
+    let end: Stamp = stamp_at(s, skip_blanks(s, i + 1)) ?? { return .None }
+    let extra: u64 = if end.end < n && s[end.end] == ' ' { end.end + 1 } else { end.end }
+    let stop: u64 = extra
+    while stop < n && s[stop] != '\n' && s[stop] != '\r' { stop += 1 }
+    let w: u64 = break_width(s, stop)
+    if w == 0 && stop < n { return .None }
+    .Some(Header { index, span: bloodsubsync.time.Span { start: start.us, end: end.us }, extra, extra_end: stop, body: stop + w })
+}
+
+@inline
+priv fn skip_blanks(s: [u8], at: u64) -> u64 {
+    let i: u64 = at
+    while i < s.len() && s[i] == ' ' { i += 1 }
+    i
+}
+
+/// What opens a cue at `at`: its times, usually with a number on the line above.
+priv fn header_at(s: [u8], at: u64) -> Option<Header> {
+    if !bloodsubsync.text.is_digit(s[at]) && s[at] != '-' { return .None }
+    if index_line(s, at) is .Some(line) {
+        if times_line(s, line.after, .Some(line.index)) is .Some(h) { return .Some(h) }
+    }
+    times_line(s, at, .None)
+}
+
+priv fn numbered_cue_at(s: [u8], at: u64) -> bool {
+    match index_line(s, at) {
+        .Some(line) => stamp_at(s, line.after) is .Some,
+        .None => false,
+    }
+}
+
+@derive(Copy)
+priv struct Content {
+    priv end: u64
+    priv next: u64
+}
+
+/// Where the content that starts at `from` ends. Blank lines stay part of it unless a number or a
+/// timestamp follows; a numbered cue ends it even without a blank line.
+priv fn content_at(s: [u8], from: u64) -> Content {
+    let n: u64 = s.len()
+    for c in from..n {
+        let w: u64 = break_width(s, c)
+        if w == 0 { continue }
+        let a: u64 = c + w
+        let blank: u64 = break_width(s, a)
+        if blank != 0 {
+            let b: u64 = a + blank
+            if b == n || stamp_at(s, b) is .Some || numbered_cue_at(s, b) { return Content { end: c, next: b } }
+        }
+        if a == n || numbered_cue_at(s, a) { return Content { end: c, next: a } }
+    }
+    Content { end: n, next: n }
+}
+
+/// Reports the text between two cues, or refuses it when `strict`.
+priv fn check_gap(text: str, expected: u64, found: u64, strict: bool) needs { std.Log } fails { Unparseable } {
+    if expected == found { return }
+    let gap: view str = text[expected..found]
+    if expected == 0 && (bloodsubsync.text.is_blank(gap) || gap == "\u{FEFF}") { return }
+    if strict {
+        fail Unparseable { expected: text[0..expected].char_count(), found: text[0..found].char_count(), text: gap.to_owned() }
+    }
+    std.Log.warn("Skipped unparseable SRT data: ${bloodsubsync.text.quoted(gap)}")
+}
+
+pub fn parse(text: str, strict: bool) -> Parsed needs { std.Log } fails { Unparseable } {
+    let s: [u8] = text
+    let out: Parsed = Parsed { spans: [], cues: [] }
+    let expected: u64 = 0
+    let from: u64 = 0
+    while from < s.len() {
+        let at: u64 = bloodsubsync.text.skip_space(s, from)
+        if at >= s.len() { break }
+        let h: Header = header_at(s, at) ?? {
+            from = at + 1
+            continue
+        }
+        check_gap(text, expected, from, strict)?
+        let body: Content = content_at(s, h.body)
+        out.spans.push(h.span)
+        out.cues.push(Cue {
+            index: h.index,
+            proprietary: text[h.extra..h.extra_end].clone(),
+            text: bloodsubsync.text.replaced(text[h.body..body.end], "\r\n", "\n"),
+        })
+        expected = body.next
+        from = body.next
+    }
+    check_gap(text, expected, s.len(), strict)?
+    out
+}
+
+/// Drops the blank lines a cue may not contain.
+priv fn legal(text: str) -> str {
+    if text.len() > 0 && !text.starts_with("\n") && !text.contains("\n\n") { return text.clone() }
+    let out: str = ""
+    for line in text.split("\n") {
+        if line.len() == 0 { continue }
+        if out.len() > 0 { out.push("\n") }
+        out.push(line)
+    }
+    out
+}
+
+/// The file for `cues` shown at `spans`: sorted by time, renumbered from 1, without cues that are
+/// empty, start before zero or end before they start.
+pub fn compose(cues: [Cue], spans: [bloodsubsync.time.Span]) -> str needs { std.Log } {
+    let order: Vec<u64> = Vec.from_fn(cues.len(), { i => i })
+    order.sort_by({ a, b =>
+        spans[a].start.cmp(spans[b].start)
+            .then(spans[a].end.cmp(spans[b].end))
+            .then((cues[a].index ?? 0).cmp(cues[b].index ?? 0))
+            .then(a.cmp(b))
+    })
+    let out: str = ""
+    let number: u64 = 0
+    for i in order {
+        let span: bloodsubsync.time.Span = spans[i]
+        let reason: str = if bloodsubsync.text.is_blank(cues[i].text) { "No content" }
+            else if span.start < 0 { "Start time < 0 seconds" }
+            else if span.start >= span.end { "Subtitle start time >= end time" }
+            else { "" }
+        if reason.len() > 0 {
+            let which: str = if cues[i].index is .Some(n) { "at index $n" } else { "with no index" }
+            std.Log.info("Skipped subtitle $which: $reason")
+            continue
+        }
+        number += 1
+        out.push("$number\n")
+        bloodsubsync.time.push_stamp(mut out, (span.start / bloodsubsync.time.MILLISECOND).to_u64(), ",")
+        out.push(" --> ")
+        bloodsubsync.time.push_stamp(mut out, (span.end / bloodsubsync.time.MILLISECOND).to_u64(), ",")
+        if cues[i].proprietary.len() > 0 {
+            out.push(" ")
+            out.push(cues[i].proprietary)
+        }
+        out.push("\n")
+        out.push(legal(cues[i].text))
+        out.push("\n\n")
+    }
+    out
+}

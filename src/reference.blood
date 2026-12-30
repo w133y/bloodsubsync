@@ -1,0 +1,180 @@
+/// What subtitles are synchronized to: a signal of when somebody speaks, from whatever source.
+namespace bloodsubsync.reference
+
+pub struct Reference {
+    /// Without a reference subtitles can only be moved by a given offset.
+    pub known: bool
+    pub speech: bloodsubsync.align.Reference
+    /// Samples from the first speech to the last, if they can be compared with those of a subtitle file.
+    pub extent: Option<u64>
+    /// The reference itself when it is a subtitle file.
+    pub subtitles: Option<bloodsubsync.subtitles.Subtitles>
+}
+
+pub struct Error {
+    pub why: str
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) { out.push(e.why) }
+}
+
+/// Protocols ffmpeg reads by itself.
+priv const PROTOCOLS: [str; 5] = ["http://", "https://", "rtmp://", "rtsp://", "ftp://"]
+
+pub fn is_remote(path: str) -> bool { PROTOCOLS.any({ p => path.starts_with(p) }) }
+
+/// The extension without its dot, empty when there is none.
+pub fn extension(path: str) -> str { std.path.extension(path) ?? "" }
+
+/// Everything before the extension.
+pub fn stem(path: str) -> str {
+    let e: u64 = extension(path).len()
+    if e == 0 { path.clone() } else { path[0..path.len() - e - 1].clone() }
+}
+
+pub fn is_array(path: str) -> bool {
+    let e: str = extension(path).lower()
+    e == "npz" || e == "npy"
+}
+
+pub fn Reference.none() -> Reference {
+    Reference { known: false, speech: bloodsubsync.align.Reference.new([]), extent: .None, subtitles: .None }
+}
+
+priv fn heard(move signal: Vec<f64>) -> Reference {
+    Reference { known: true, speech: bloodsubsync.align.Reference.new(move signal), extent: .None, subtitles: .None }
+}
+
+/// The names of `--vad` this port knows. The others of ffsubsync need PyTorch.
+pub const DETECTORS: [str; 4] = ["subs_then_webrtc", "webrtc", "subs_then_auditok", "auditok"]
+
+/// `s:0` and `0:s:0` are the same stream.
+priv fn full_stream(stream: Option<str>) -> Option<str> {
+    let s: str = stream.clone()?
+    .Some(if s.starts_with("0:") { s } else { "0:$s" })
+}
+
+/// How to run ffmpeg or ffprobe.
+pub fn tool(a: bloodsubsync.cli.Args, name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let file: str = if std.os.target() is .Windows { "$name.exe" } else { name.clone() }
+    let place: str = a.ffmpeg_path.clone() ?? { return resource(file) }
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(place)
+    if stat is .Some(s) && s.kind is .Dir { return std.path.join(place, file) }
+    // The path of ffmpeg itself: ffprobe is next to it.
+    if name == "ffmpeg" { return place }
+    std.path.join(std.path.parent(place) ?? "", file)
+}
+
+/// Bundles of ffsubsync tell in this variable where they keep ffmpeg.
+priv fn resource(file: str) -> str needs { std.sys.Env } {
+    let dir: str = std.sys.Env.var_non_empty("ffsubsync_resources_xj48gjdkl340") ?? { return file.clone() }
+    std.path.join(std.path.join(dir, "ffmpeg-bin"), file)
+}
+
+pub fn source(a: bloodsubsync.cli.Args) -> bloodsubsync.media.Source needs { std.sys.Env, std.sys.Fs } {
+    bloodsubsync.media.Source {
+        path: a.reference.clone() ?? "",
+        ffmpeg: tool(a, "ffmpeg"),
+        ffprobe: tool(a, "ffprobe"),
+        stream: full_stream(a.reference_stream),
+        start_seconds: a.start_seconds,
+        max_seconds: a.max_duration_seconds,
+        frame_rate: a.frame_rate.to_u64(),
+        quiet: a.non_speech_label,
+        detector: if (a.vad.clone() ?? "").contains("auditok") { .Energy } else { .Webrtc },
+        progress: if a.vlc_mode { .Percent } else { .Bar },
+    }
+}
+
+/// Finds the speech of the reference.
+pub fn read(a: bloodsubsync.cli.Args) -> Reference needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.Log } fails { Error } {
+    let path: str = a.reference.clone() ?? { return Reference.none() }
+    let s: bloodsubsync.media.Source = source(a)
+    if a.pgs_ref_stream is .Some(stream) {
+        let wanted: Option<str> = if stream == "auto" { .None } else { full_stream(.Some(stream.clone())) }
+        return heard(from_images(s, wanted)?)
+    }
+    if a.whisper_weights is .Some(weights) { return heard(from_transcript(a, s, weights)?) }
+    let kind: Option<bloodsubsync.subtitles.Kind> = bloodsubsync.subtitles.Kind.of(extension(path))
+    if (kind is .Some(_) || is_array(path)) && a.vad is .Some(_) { std.Log.warn("Vad specified, but reference was not a movie") }
+    if kind is .Some(k) { return from_subtitles(a, s, k)? }
+    if is_array(path) {
+        let data: Vec<u8> = std.sys.Fs.read(path) catch { e => fail Error { why: "$e" } }
+        let signal: Vec<f64> = bloodsubsync.npz.read(data) catch { e => fail Error { why: "$e" } }
+        for x in mut signal { if x < 1.0 { x = a.non_speech_label } }
+        return heard(move signal)
+    }
+    if a.reference_encoding is .Some(_) { std.Log.warn("Reference srt encoding specified, but reference was a video file") }
+    if a.multi_segment_sync {
+        let o: bloodsubsync.media.Sampling = bloodsubsync.media.Sampling { segments: a.segment_count, skip_edges: a.skip_intro_outro, workers: a.parallel_workers }
+        return heard(bloodsubsync.media.sampled(s, o) catch { e => fail Error { why: "$e" } })
+    }
+    let subtitles_first: bool = (a.vad.clone() ?? DETECTORS[0]).starts_with("subs_then_")
+    if subtitles_first && (s.stream is .None || (s.stream.clone() ?? "").starts_with("0:s:")) {
+        std.Log.info("Checking video for subtitles stream...")
+        try {
+            let signal: Vec<f64> = bloodsubsync.media.embedded(s)?
+            std.Log.info("...success!")
+            return heard(move signal)
+        } catch { e => std.Log.info("$e") }
+    }
+    if a.extract_audio_first && is_remote(path) { return heard(from_copy(s)?) }
+    heard(bloodsubsync.media.voice(s) catch { e => fail Error { why: "$e" } })
+}
+
+priv fn from_subtitles(a: bloodsubsync.cli.Args, s: bloodsubsync.media.Source, kind: bloodsubsync.subtitles.Kind) -> Reference needs { std.sys.Process, std.sys.Fs, std.Log } fails { Error } {
+    let data: Vec<u8> = if is_remote(s.path) {
+        bloodsubsync.media.fetch(s.ffmpeg, s.path) catch { e => fail Error { why: "$e" } }
+    } else {
+        std.sys.Fs.read(s.path) catch { e => fail Error { why: "$e" } }
+    }
+    let o: bloodsubsync.subtitles.Options = bloodsubsync.subtitles.Options { encoding: a.reference_encoding.clone() ?? "infer", max_seconds: a.max_subtitle_seconds, start_seconds: a.start_seconds, strict: a.strict }
+    let subs: bloodsubsync.subtitles.Subtitles = bloodsubsync.subtitles.read(data, kind, o) catch { e => fail Error { why: "$e" } }
+    let signal: Vec<f64> = bloodsubsync.speech.from_spans(subs.spans, subs.spoken, a.start_seconds.to_f64(), 1.0) catch { e => fail Error { why: "$e" } }
+    let extent: Option<u64> = bloodsubsync.speech.extent(signal)
+    Reference { known: true, speech: bloodsubsync.align.Reference.new(move signal), extent, subtitles: .Some(subs) }
+}
+
+priv fn from_images(s: bloodsubsync.media.Source, stream: Option<str>) -> Vec<f64> needs { std.sys.Process, std.Log } fails { Error } {
+    try { bloodsubsync.media.images(s, stream)? } catch {
+        bloodsubsync.speech.TooLong { seconds } => fail Error { why: "${bloodsubsync.speech.TooLong { seconds }}" },
+        e => fail Error { why: "$e" },
+    }
+}
+
+priv fn from_transcript(a: bloodsubsync.cli.Args, s: bloodsubsync.media.Source, weights: str) -> Vec<f64> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.Log } fails { Error } {
+    let o: bloodsubsync.whisper.Options = bloodsubsync.whisper.Options { weights: at_home(weights), language: a.language.clone(), extra: a.whisper_args.clone() }
+    if a.vad is .Some(v) {
+        let path: str = at_home(v)
+        if std.sys.Fs.exists(path) ?? false {
+            o.detector = .Some(path)
+        } else if DETECTORS.any({ d => d == v }) {
+            std.Log.warn("--vad '$v' is ignored in whisper-transcription mode (whisper does its own speech detection); to enable whisper's optional VAD fragmentation, pass a path to a ggml VAD model as --vad instead.")
+        } else {
+            std.Log.warn("--vad '$v' is not an existing file, so it is not used as a whisper VAD model; ignoring.")
+        }
+    }
+    bloodsubsync.whisper.speech(s, o) catch { e => fail Error { why: "$e" } }
+}
+
+/// The shell leaves `~` alone in `--flag=~/file`, and ffmpeg does not know it.
+priv fn at_home(path: str) -> str needs { std.sys.Env } {
+    if path != "~" && !path.starts_with("~/") { return path.clone() }
+    let home: str = std.sys.Env.var_non_empty("HOME") ?? std.sys.Env.var_non_empty("USERPROFILE") ?? { return path.clone() }
+    home.push(path[1..path.len()])
+    home
+}
+
+priv fn from_copy(s: bloodsubsync.media.Source) -> Vec<f64> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.Log } fails { Error } {
+    let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodsubsync") catch { e => fail Error { why: "$e" } }
+    let local: bloodsubsync.media.Source = s.clone()
+    let path: str = std.path.join(dir.path(), "reference.mka")
+    if bloodsubsync.media.copy_sound(s, path) ?? false { local.path = path }
+    let signal: std.Result<Vec<f64>, bloodsubsync.media.Error> = try bloodsubsync.media.voice(local)
+    std.r#test.TempDir.close(move dir) ?? ()
+    match signal {
+        .Ok(heard) => heard.clone(),
+        .Err(e) => fail Error { why: "$e" },
+    }
+}

@@ -1,0 +1,361 @@
+/// SubStation Alpha: ASS (`v4.00+`) and the older SSA (`v4.00`).
+namespace bloodsubsync.script
+
+@derive(Copy)
+priv enum StyleField {
+    FontName, FontSize, Primary, Secondary, Tertiary, OutlineColor, Back, Bold, Italic, Underline, StrikeOut,
+    ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV,
+    AlphaLevel, Encoding,
+}
+
+priv const ASS_FIELDS: [StyleField; 22] = [
+    .FontName, .FontSize, .Primary, .Secondary, .OutlineColor, .Back, .Bold, .Italic, .Underline, .StrikeOut,
+    .ScaleX, .ScaleY, .Spacing, .Angle, .BorderStyle, .Outline, .Shadow, .Alignment, .MarginL, .MarginR, .MarginV,
+    .Encoding,
+]
+
+priv const SSA_FIELDS: [StyleField; 17] = [
+    .FontName, .FontSize, .Primary, .Secondary, .Tertiary, .Back, .Bold, .Italic, .BorderStyle, .Outline, .Shadow,
+    .Alignment, .MarginL, .MarginR, .MarginV, .AlphaLevel, .Encoding,
+]
+
+priv const ASS_STYLE_FORMAT: str = "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"
+priv const SSA_STYLE_FORMAT: str = "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding"
+
+/// SSA's numbers for the keypad positions 1 to 9.
+priv const SSA_ALIGNMENT: [i64; 9] = [1, 2, 3, 9, 10, 11, 5, 6, 7]
+
+/// The last moment the format can write, 9:59:59.99.
+priv const LAST_MS: i64 = 35_999_990
+
+/// `&HAABBGGRR` or a decimal number, `.None` when it is neither.
+priv fn parse_color(value: str) -> Option<u32> {
+    let v: view str = bloodsubsync.text.strip(value)
+    if !v.starts_with("&") {
+        let n: i64 = bloodsubsync.text.parse_int(v)?
+        return .Some(n.to_u32())
+    }
+    let hex: view str = if v.len() > 2 { v[2..v.len()] } else { "" }
+    if hex.len() == 0 { return .None }
+    let color: u32 = 0
+    let digits: [u8] = hex
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_hexdigit(digits[i]) { return .None }
+        color = ((color & 0x0FFFFFFF) << 4) | std.num.digit_value(digits[i]).to_u32()
+    }
+    .Some(color)
+}
+
+/// Sets one field from its text. A value that does not parse leaves the default.
+priv fn set_style_field(mut s: Style, field: StyleField, value: str, ssa: bool) {
+    match field {
+        .FontName => s.fontname = bloodsubsync.text.strip(value).to_owned(),
+        .FontSize => s.fontsize = bloodsubsync.text.parse_float(value) ?? s.fontsize,
+        .Primary => s.primary = parse_color(value) ?? s.primary,
+        .Secondary => s.secondary = parse_color(value) ?? s.secondary,
+        .Tertiary => s.tertiary = parse_color(value) ?? s.tertiary,
+        .OutlineColor => s.outline_color = parse_color(value) ?? s.outline_color,
+        .Back => s.back = parse_color(value) ?? s.back,
+        .Bold => s.bold = value != "0",
+        .Italic => s.italic = value != "0",
+        .Underline => s.underline = value != "0",
+        .StrikeOut => s.strikeout = value != "0",
+        .ScaleX => s.scale_x = bloodsubsync.text.parse_float(value) ?? s.scale_x,
+        .ScaleY => s.scale_y = bloodsubsync.text.parse_float(value) ?? s.scale_y,
+        .Spacing => s.spacing = bloodsubsync.text.parse_float(value) ?? s.spacing,
+        .Angle => s.angle = bloodsubsync.text.parse_float(value) ?? s.angle,
+        .BorderStyle => s.border_style = bloodsubsync.text.parse_int(value) ?? s.border_style,
+        .Outline => s.outline = bloodsubsync.text.parse_float(value) ?? s.outline,
+        .Shadow => s.shadow = bloodsubsync.text.parse_float(value) ?? s.shadow,
+        .Alignment => {
+            let n: i64 = bloodsubsync.text.parse_int(value) ?? 0
+            if ssa {
+                for k in 0u64..9 {
+                    if SSA_ALIGNMENT[k] == n { s.alignment = k.to_i64() + 1 }
+                }
+            } else if n >= 1 && n <= 9 { s.alignment = n }
+        },
+        .MarginL => s.margin_l = bloodsubsync.text.parse_int(value) ?? s.margin_l,
+        .MarginR => s.margin_r = bloodsubsync.text.parse_int(value) ?? s.margin_r,
+        .MarginV => s.margin_v = bloodsubsync.text.parse_int(value) ?? s.margin_v,
+        .AlphaLevel => s.alpha_level = bloodsubsync.text.parse_int(value) ?? s.alpha_level,
+        .Encoding => s.encoding = bloodsubsync.text.parse_int(value) ?? s.encoding,
+    }
+}
+
+priv fn push_flag(mut out: str, on: bool) { out.push(if on { "-1" } else { "0" }) }
+
+/// A size or a scale, without the fraction of a whole number.
+priv fn push_number(mut out: str, x: f64) {
+    if std.f64.trunc(x) == x && std.f64.abs(x) < 9e18 { out.push_i64(x.to_i64()) } else { out.push(bloodsubsync.text.float_repr(x)) }
+}
+
+priv fn push_color(mut out: str, color: u32, ssa: bool) {
+    if ssa {
+        out.push_u64((color & 0x00FFFFFF).to_u64())
+        return
+    }
+    out.push("&H")
+    let digits: str = "0123456789ABCDEF"
+    for k in 0u32..8 {
+        let d: u64 = ((color >> (28 - k * 4)) & 0xF).to_u64()
+        out.push(digits[d..d + 1])
+    }
+}
+
+priv fn push_style_field(mut out: str, s: Style, field: StyleField, ssa: bool) {
+    match field {
+        .FontName => out.push(s.fontname),
+        .FontSize => push_number(mut out, s.fontsize),
+        .Primary => push_color(mut out, s.primary, ssa),
+        .Secondary => push_color(mut out, s.secondary, ssa),
+        .Tertiary => push_color(mut out, s.tertiary, ssa),
+        .OutlineColor => push_color(mut out, s.outline_color, ssa),
+        .Back => push_color(mut out, s.back, ssa),
+        .Bold => push_flag(mut out, s.bold),
+        .Italic => push_flag(mut out, s.italic),
+        .Underline => push_flag(mut out, s.underline),
+        .StrikeOut => push_flag(mut out, s.strikeout),
+        .ScaleX => push_number(mut out, s.scale_x),
+        .ScaleY => push_number(mut out, s.scale_y),
+        .Spacing => push_number(mut out, s.spacing),
+        .Angle => push_number(mut out, s.angle),
+        .BorderStyle => out.push_i64(s.border_style),
+        .Outline => push_number(mut out, s.outline),
+        .Shadow => push_number(mut out, s.shadow),
+        .Alignment => out.push_i64(if ssa { SSA_ALIGNMENT[(s.alignment - 1).to_u64()] } else { s.alignment }),
+        .MarginL => out.push_i64(s.margin_l),
+        .MarginR => out.push_i64(s.margin_r),
+        .MarginV => out.push_i64(s.margin_v),
+        .AlphaLevel => out.push_i64(s.alpha_level),
+        .Encoding => out.push_i64(s.encoding),
+    }
+}
+
+/// `[Name]` with a lowercase letter inside, which uuencoded fonts never have, after at most three
+/// stray characters such as a byte order mark.
+priv fn is_heading(line: str) -> bool {
+    let s: [u8] = line
+    let skipped: u64 = 0
+    for i in 0..s.len() {
+        if s[i] & 0xC0 == 0x80 { continue }
+        if skipped > 3 { return false }
+        skipped += 1
+        if s[i] != '[' { continue }
+        let lower: bool = false
+        for k in i + 1..s.len() {
+            if s[k] == ']' {
+                if lower { return true }
+                break
+            }
+            if s[k] >= 'a' && s[k] <= 'z' { lower = true }
+        }
+    }
+    false
+}
+
+/// The name on a `fontname: x` or `filename: x` line.
+priv fn attachment_name(line: str) -> Option<str> {
+    if !line.starts_with("fontname:") && !line.starts_with("filename:") { return .None }
+    let from: u64 = bloodsubsync.text.skip_space(line, 9)
+    if from == 9 { return .None }
+    let to: u64 = from
+    while to < line.len() && bloodsubsync.text.space_width(line, to) == 0 { to += 1 }
+    if to == from { return .None }
+    .Some(line[from..to].clone())
+}
+
+/// `H:MM:SS.cc` or `H:MM:SS`, possibly negative, in milliseconds.
+priv fn parse_time(value: str) -> i64 fails { Error } {
+    let v: view str = bloodsubsync.text.strip(value)
+    let below: bool = v.starts_with("-")
+    let t: view str = if below { v[1..v.len()] } else { v }
+    let s: [u8] = t
+    let ms: i64 = if stamp_at(s, 0) is .Some(stamp) { stamp.ms } else {
+        let short: Stamp = short_stamp_at(s, 0) ?? { fail .BadTimestamp { text: v.to_owned() } }
+        short.ms
+    }
+    if below { -ms } else { ms }
+}
+
+/// Splits at most `limit` times at commas; the last piece keeps the rest.
+priv fn split_fields(s: str, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while out.len() < limit {
+        let at: u64 = s.find_from(",", from) ?? s.len()
+        if at == s.len() { break }
+        out.push(s[from..at].clone())
+        from = at + 1
+    }
+    out.push(s[from..s.len()].clone())
+    out
+}
+
+priv fn parse_event(mut out: Script, rest: str, comment: bool, ssa: bool) fails { Error } {
+    let e: Event = Event { comment }
+    let start: i64 = 0
+    let end: i64 = 10000
+    let fields: Vec<str> = split_fields(bloodsubsync.text.strip(rest), 9)
+    for i in 0..fields.len() {
+        let v: view str = fields[i]
+        match i {
+            0 => if ssa { e.marked = v.ends_with("1") } else { e.layer = bloodsubsync.text.parse_int(v) ?? 0 },
+            1 => start = parse_time(v)?,
+            2 => end = parse_time(v)?,
+            3 => e.style = v.to_owned(),
+            4 => e.name = v.to_owned(),
+            5 => e.margin_l = bloodsubsync.text.parse_int(v) ?? 0,
+            6 => e.margin_r = bloodsubsync.text.parse_int(v) ?? 0,
+            7 => e.margin_v = bloodsubsync.text.parse_int(v) ?? 0,
+            8 => e.effect = v.to_owned(),
+            _ => e.text = v.to_owned(),
+        }
+    }
+    out.push(start, end, move e)
+}
+
+@derive(Copy, Eq)
+priv enum Section { Info, Fonts, Skipped, Lines }
+
+priv fn parse_substation(text: str, ssa: bool) -> Script fails { Error } {
+    let out: Script = Script.new()
+    out.styles.clear()
+    out.info.clear()
+    let section: Section = .Lines
+    // the font whose lines are being read
+    let font: Option<u64> = .None
+    for raw in lines_of(text) {
+        let line: view str = bloodsubsync.text.strip(raw)
+        if is_heading(line) {
+            font = .None
+            section = if line.contains("Info") { .Info }
+                else if line.contains("Aegisub") || line.contains("Graphics") { .Skipped }
+                else if line.contains("Fonts") { .Fonts }
+                else { .Lines }
+            continue
+        }
+        match section {
+            .Info => {
+                let colon: u64 = line.find(":") ?? line.len()
+                if line.starts_with(";") || colon == line.len() { continue }
+                set_info(mut out, line[0..colon], bloodsubsync.text.strip(line[colon + 1..line.len()]))
+            },
+            .Fonts => {
+                if attachment_name(line) is .Some(name) {
+                    font = .Some(open_font(mut out, name))
+                } else if line.len() == 0 {
+                    font = .None
+                } else if font is .Some(i) {
+                    out.fonts[i].lines.push(line.to_owned())
+                }
+            },
+            .Skipped => {},
+            .Lines => {
+                if line.starts_with("Style:") {
+                    let fields: Vec<str> = split_fields(bloodsubsync.text.strip(line[6..line.len()]), 1000)
+                    let style: Style = Style {}
+                    let order: [StyleField] = if ssa { SSA_FIELDS } else { ASS_FIELDS }
+                    for i in 1..std.num.min(fields.len(), order.len() + 1) {
+                        set_style_field(mut style, order[i - 1], fields[i], ssa)
+                    }
+                    if out.style_at(fields[0]) is .Some(i) { out.styles[i].style = style }
+                    else { out.styles.push(NamedStyle { name: fields[0].clone(), style }) }
+                } else if line.starts_with("Dialogue:") {
+                    parse_event(mut out, line[9..line.len()], false, ssa)?
+                } else if line.starts_with("Comment:") {
+                    parse_event(mut out, line[8..line.len()], true, ssa)?
+                }
+            },
+        }
+    }
+    out
+}
+
+/// The place of the font called `name`, emptied when the file repeats it.
+priv fn open_font(mut out: Script, name: str) -> u64 {
+    for i in 0..out.fonts.len() {
+        if out.fonts[i].name == name {
+            out.fonts[i].lines.clear()
+            return i
+        }
+    }
+    out.fonts.push(Font { name: name.clone(), lines: [] })
+    out.fonts.len() - 1
+}
+
+priv fn set_info(mut s: Script, key: view str, value: view str) {
+    for entry in mut s.info {
+        if entry.key == key {
+            entry.value = value.to_owned()
+            return
+        }
+    }
+    s.info.push(Info { key: key.to_owned(), value: value.to_owned() })
+}
+
+/// `H:MM:SS.cc`, rounded to centiseconds and held within what the format can write.
+priv fn push_time(mut out: str, us: i64) {
+    let ms: u64 = (std.num.clamp(bloodsubsync.time.to_millis(us), 0, LAST_MS) + 5).to_u64()
+    let cs: u64 = ms / 10
+    out.push("${cs / 360_000}:")
+    bloodsubsync.time.push_padded(mut out, cs / 6000 % 60, 2)
+    out.push(":")
+    bloodsubsync.time.push_padded(mut out, cs / 100 % 60, 2)
+    out.push(".")
+    bloodsubsync.time.push_padded(mut out, cs % 100, 2)
+}
+
+/// The script with its events shown at `spans`.
+pub fn Script.to_substation(s: Script, spans: [bloodsubsync.time.Span], ssa: bool) -> str {
+    let out: str = "[Script Info]\n; Script generated by pysubs2\n; https://pypi.python.org/pypi/pysubs2\n"
+    let version: str = if ssa { "v4.00" } else { "v4.00+" }
+    let written: bool = false
+    for entry in s.info {
+        let own: bool = entry.key == "ScriptType"
+        written = written || own
+        out.push("${entry.key}: ${if own { version } else { entry.value }}\n")
+    }
+    if !written { out.push("ScriptType: $version\n") }
+    out.push(if ssa { "\n[V4 Styles]\n" } else { "\n[V4+ Styles]\n" })
+    out.push(if ssa { SSA_STYLE_FORMAT } else { ASS_STYLE_FORMAT })
+    out.push("\n")
+    let order: [StyleField] = if ssa { SSA_FIELDS } else { ASS_FIELDS }
+    for named in s.styles {
+        out.push("Style: ${named.name}")
+        for field in order {
+            out.push(",")
+            push_style_field(mut out, named.style, field, ssa)
+        }
+        out.push("\n")
+    }
+    if s.fonts.len() > 0 {
+        out.push("\n[Fonts]\n")
+        let fonts: Vec<u64> = Vec.from_fn(s.fonts.len(), { i => i })
+        fonts.sort_by({ a, b => s.fonts[a].name.cmp(s.fonts[b].name) })
+        for i in fonts {
+            out.push("fontname: ${s.fonts[i].name}\n")
+            for line in s.fonts[i].lines {
+                out.push(line)
+                out.push("\n")
+            }
+            out.push("\n")
+        }
+    }
+    out.push("\n[Events]\nFormat: ")
+    out.push(if ssa { "Marked" } else { "Layer" })
+    out.push(", Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+    for i in 0..s.events.len() {
+        let e: view Event = s.events[i]
+        out.push(if e.comment { "Comment: " } else { "Dialogue: " })
+        if ssa { out.push(if e.marked { "Marked=1" } else { "Marked=0" }) } else { out.push_i64(e.layer) }
+        out.push(",")
+        push_time(mut out, spans[i].start)
+        out.push(",")
+        push_time(mut out, spans[i].end)
+        out.push(",${e.style},${e.name},${e.margin_l},${e.margin_r},${e.margin_v},${e.effect},")
+        out.push(e.text)
+        out.push("\n")
+    }
+    out
+}

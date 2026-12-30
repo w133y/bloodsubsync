@@ -1,0 +1,60 @@
+namespace bloodsubsync.cli
+
+priv fn args(line: str) -> Args fails { Error } {
+    let words: Vec<str> = []
+    for w in line.split(" ") { words.push(w.clone()) }
+    if parse(words)? is .Run { args } { return args.clone() }
+    fail .Unknown { flags: line.clone() }
+}
+
+priv fn refused(line: str) -> str {
+    let r: std.Result<Args, Error> = try args(line)
+    match r {
+        .Ok(_) => "",
+        .Err(e) => "$e",
+    }
+}
+
+test "values follow a flag or are glued to it" {
+    let a: Args = args("movie.mkv -i a.srt b.srt -oout.srt --vad=webrtc --max-offset-seconds 90")?
+    assert a.reference == .Some("movie.mkv")
+    assert a.inputs == .Some(["a.srt", "b.srt"])
+    assert a.output == .Some("out.srt")
+    assert a.vad == .Some("webrtc")
+    assert a.max_offset_seconds == 90.0
+}
+
+test "negative numbers are values" {
+    assert args("m --apply-offset-seconds -2.5")?.apply_offset_seconds == -2.5
+}
+
+test "a flag may be shortened while it is clear" {
+    assert args("m --overwrite")?.overwrite_input
+    assert args("m --reftrack 0:s:1")?.reference_stream == .Some("0:s:1")
+    assert refused("m --max") == "ambiguous option: --max could match --max-subtitle-seconds, --max-offset-seconds, --max-duration-seconds, --max-framerate-deviation"
+}
+
+test "some flags have a value of their own" {
+    assert args("m --split-penalty -i a.srt")?.split_penalty == .Some(5.0)
+    assert args("m --split-penalty 9")?.split_penalty == .Some(9.0)
+    assert args("m --pgsstream")?.pgs_ref_stream == .Some("auto")
+}
+
+test "what follows two dashes is a file" {
+    assert args("-- -strange.mkv")?.reference == .Some("-strange.mkv")
+}
+
+test "mistakes are named" {
+    assert refused("m --nonsense") == "unrecognized arguments: --nonsense"
+    assert refused("m -o").ends_with("expected one argument")
+    assert refused("m --gss=1").ends_with("ignored explicit argument '1'")
+    assert refused("m --start-seconds 1.5").ends_with("invalid int value: '1.5'")
+    assert refused("m --min-score x").ends_with("invalid float value: 'x'")
+}
+
+test "help lists every flag that has an explanation and fits a terminal" {
+    let text: str = help()
+    for f in FLAGS { if !f.help.is_empty() { assert text.contains(first_name(f)) } }
+    assert !text.contains("--vlc-mode")
+    for line in text.split("\n") { assert line.len() <= 80 }
+}

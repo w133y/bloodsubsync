@@ -1,0 +1,430 @@
+/// The speech of a video or audio file, as ffmpeg and ffprobe show it: from embedded subtitles, from the
+/// sound track, from the sound of a few segments, or from the times of image subtitles.
+namespace bloodsubsync.media
+
+/// How speech is told from other sound.
+@derive(Copy, Eq, Show)
+pub enum Detector { Webrtc, Energy }
+
+pub struct Source {
+    /// A file, or a URL ffmpeg can open.
+    pub path: str
+    pub ffmpeg: str = "ffmpeg"
+    pub ffprobe: str = "ffprobe"
+    /// The stream to use, as `0:a:1` or `0:s:0`.
+    pub stream: Option<str> = .None
+    pub start_seconds: i64 = 0
+    /// How much to listen to, from the start on.
+    pub max_seconds: Option<f64> = .None
+    /// Samples of sound in a second.
+    pub frame_rate: u64 = 48000
+    /// The level of windows without speech.
+    pub quiet: f64 = 0.0
+    pub detector: Detector = .Webrtc
+    pub progress: bloodsubsync.progress.Style = .Off
+}
+
+pub enum Error {
+    /// The program could not be started.
+    CannotRun { program: str, why: str },
+    NoSubtitles,
+    NoStream { stream: str },
+    NoSound,
+    NoSegmentSound,
+    NoDuration { path: str },
+    NoImageSubtitles { path: str },
+    NoImageTimes { path: str, stream: str },
+    CannotFetch { url: str },
+    /// The temporary directory.
+    Disk { why: str },
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .CannotRun { program, why } => out.push("cannot run $program ($why); install ffmpeg or point --ffmpeg-path at it"),
+            .NoSubtitles => out.push("Video file appears to lack subtitle stream"),
+            .NoStream { stream } => out.push("Stream $stream not found"),
+            .NoSound => out.push("Unable to detect speech. Perhaps try specifying a different stream / track, or a different vad."),
+            .NoSegmentSound => out.push("Unable to detect speech in any sampled segment. Perhaps try specifying a different stream / track, or a different vad."),
+            .NoDuration { path } => out.push("multi-segment sync needs the reference duration, but probing '$path' failed"),
+            .NoImageSubtitles { path } => out.push("No hdmv_pgs_subtitle stream found in $path. Specify one explicitly with --pgs-ref-stream."),
+            .NoImageTimes { path, stream } => out.push("Failed to get PGS timings via ffprobe for stream $stream from $path. Make sure the stream exists and is an hdmv_pgs_subtitle track (check with: ffprobe -show_streams $path)."),
+            .CannotFetch { url } => out.push("ffmpeg could not download $url"),
+            .Disk { why } => out.push(why),
+        }
+    }
+}
+
+/// Sound is 16 bits a sample.
+priv const SAMPLE_BYTES: u64 = 2
+
+priv fn add(mut argv: Vec<str>, words: [str]) { for w in words { argv.push(w.clone()) } }
+
+pub fn command(argv: [str]) -> std.sys.RawCommand {
+    let words: Vec<std.bytes.Bytes> = []
+    for a in argv {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str(a)
+        words.push(move b)
+    }
+    std.sys.RawCommand.new(move words)
+}
+
+/// Runs a program to its end and returns what it wrote.
+pub fn output(argv: [str]) -> std.sys.BytesOutput needs { std.sys.Process } fails { Error } {
+    let all: Vec<std.sys.BytesOutput> = outputs([command(argv)], 1, argv[0])?
+    all.pop() ?? { fail .CannotRun { program: argv[0].clone(), why: "no answer" } }
+}
+
+/// Runs several commands of one program, at most `width` at a time.
+priv fn outputs(commands: Vec<std.sys.RawCommand>, width: u64, program: str) -> Vec<std.sys.BytesOutput> needs { std.sys.Process } fails { Error } {
+    let all: Vec<std.sys.BytesOutput> = std.sys.run_bytes_batch(commands, width) catch { e => fail .CannotRun { program: program.clone(), why: "$e" } }
+    for one in all {
+        if one.spawn is .Some(e) { fail .CannotRun { program: program.clone(), why: "$e" } }
+    }
+    all
+}
+
+pub fn succeeded(o: std.sys.BytesOutput) -> bool { o.status is .Code { code } && code == 0 && !o.truncated }
+
+/// `key=value|key=value` lines of ffprobe.
+priv fn field(line: str, key: str) -> Option<str> {
+    for part in line.split("|") {
+        if part.starts_with(key) && part.len() > key.len() && part.byte(key.len()) == '=' { return .Some(part[key.len() + 1..part.len()].clone()) }
+    }
+    .None
+}
+
+priv fn probe(s: Source, options: [str]) -> Option<Vec<str>> needs { std.sys.Process } {
+    let argv: Vec<str> = [s.ffprobe.clone(), "-loglevel", "fatal"]
+    add(mut argv, options)
+    add(mut argv, ["-of", "compact=p=0", s.path.clone()])
+    let o: std.sys.BytesOutput = output(argv) ?? { return .None }
+    if !succeeded(o) { return .None }
+    .Some(std.text.from_utf8_lossy(o.stdout).lines())
+}
+
+/// The length of the file in seconds, if ffprobe can tell.
+pub fn duration(s: Source) -> Option<f64> needs { std.sys.Process } {
+    for line in probe(s, ["-show_entries", "format=duration"])? {
+        if field(line, "duration") is .Some(d) { return bloodsubsync.text.parse_float(d) }
+    }
+    .None
+}
+
+/// Image subtitles have no text, and asking ffmpeg for it would spoil the other streams.
+priv const IMAGE_CODECS: [str; 5] = ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "dvb_teletext", "xsub"]
+
+/// The text subtitle streams, as `0:3`. Empty when there are none or ffprobe cannot tell.
+pub fn text_streams(s: Source) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    for line in probe(s, ["-select_streams", "s", "-show_entries", "stream=index,codec_name"]) ?? [] {
+        let index: str = field(line, "index") ?? { continue }
+        let codec: str = (field(line, "codec_name") ?? "").lower()
+        if !IMAGE_CODECS.any({ c => c == codec }) { out.push("0:$index") }
+    }
+    out
+}
+
+/// The files ffmpeg makes of subtitle streams in one go.
+priv fn extract_together(s: Source, streams: [str]) -> Option<Vec<Vec<u8>>> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Error } {
+    let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodsubsync") catch { e => fail .Disk { why: "$e" } }
+    let argv: Vec<str> = [s.ffmpeg.clone(), "-loglevel", "fatal", "-nostdin", "-i", s.path.clone()]
+    let paths: Vec<str> = []
+    for i in 0..streams.len() {
+        let path: str = std.path.join(dir.path(), "embedded.$i.srt")
+        add(mut argv, ["-map", streams[i].clone(), "-f", "srt", path.clone()])
+        paths.push(path)
+    }
+    let run: Option<std.sys.BytesOutput> = try output(argv)
+    let files: Vec<Vec<u8>> = []
+    for path in paths {
+        let data: Vec<u8> = std.sys.Fs.read(path) ?? []
+        if data.len() > 0 { files.push(data) }
+    }
+    std.r#test.TempDir.close(move dir) ?? ()
+    if run is .Some(o) && succeeded(o) { .Some(files) } else { .None }
+}
+
+/// One stream after the other, up to the first that ffmpeg cannot turn into text.
+priv fn extract_one_by_one(s: Source, streams: [str]) -> Vec<Vec<u8>> needs { std.sys.Process } fails { Error } {
+    let files: Vec<Vec<u8>> = []
+    for stream in streams {
+        let o: std.sys.BytesOutput = output([s.ffmpeg.clone(), "-loglevel", "fatal", "-nostdin", "-i", s.path.clone(), "-map", stream.clone(), "-f", "srt", "-"])?
+        if !succeeded(o) { break }
+        files.push(o.stdout)
+    }
+    files
+}
+
+/// The signal of the embedded subtitles that go on for the longest.
+pub fn embedded(s: Source) -> Vec<f64> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.Log } fails { Error } {
+    let files: Vec<Vec<u8>> = if s.stream is .Some(stream) {
+        extract_one_by_one(s, [stream.clone()])?
+    } else {
+        let streams: Vec<str> = text_streams(s)
+        if streams.len() > 0 {
+            extract_together(s, streams)? ?? extract_one_by_one(s, streams)?
+        } else {
+            // Without ffprobe the first five have to do.
+            extract_one_by_one(s, ["0:s:0", "0:s:1", "0:s:2", "0:s:3", "0:s:4"])?
+        }
+    }
+    let best: Vec<f64> = []
+    let longest: i64 = -1
+    for file in files {
+        let (signal, end) = transcript_signal(file, s.start_seconds) ?? { continue }
+        if end > longest && bloodsubsync.speech.total(signal) > 0.0 {
+            longest = end
+            best = signal
+        }
+    }
+    if longest < 0 {
+        if s.stream is .Some(stream) { fail .NoStream { stream: stream.clone() } }
+        fail .NoSubtitles
+    }
+    best
+}
+
+/// The signal of SubRip text ffmpeg wrote, and when its last cue ends.
+pub fn transcript_signal(file: [u8], start_seconds: i64) -> Option<(Vec<f64>, i64)> needs { std.Log } {
+    let subs: bloodsubsync.subtitles.Subtitles = bloodsubsync.subtitles.read(file, .Srt, bloodsubsync.subtitles.Options { start_seconds }) ?? { return .None }
+    let end: i64 = 0
+    for span in subs.spans { end = std.num.max(end, span.end) }
+    let signal: Vec<f64> = bloodsubsync.speech.from_spans(subs.spans, subs.spoken, start_seconds.to_f64(), 1.0) ?? { return .None }
+    .Some((signal, end))
+}
+
+/// The options that choose the stretch of the file.
+pub fn Source.window(s: Source) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.start_seconds > 0 { add(mut out, ["-ss", bloodsubsync.time.clock(s.start_seconds * bloodsubsync.time.SECOND)]) }
+    if s.max_seconds is .Some(m) { add(mut out, ["-t", bloodsubsync.time.clock(bloodsubsync.time.from_seconds(m))]) }
+    out
+}
+
+/// The options that choose the sound track.
+pub fn Source.track(s: Source) -> Vec<str> {
+    if s.stream is .Some(stream) && stream.starts_with("0:a:") { return ["-map", stream.clone()] }
+    []
+}
+
+/// Decodes the sound to one channel of raw samples on standard output.
+priv fn Source.listen(s: Source) -> Vec<str> {
+    let argv: Vec<str> = [s.ffmpeg.clone()]
+    add(mut argv, s.window())
+    add(mut argv, ["-loglevel", "fatal", "-nostdin", "-i", s.path.clone()])
+    add(mut argv, s.track())
+    add(mut argv, ["-f", "s16le", "-ac", "1", "-acodec", "pcm_s16le", "-af", "aresample=async=1", "-ar", "${s.frame_rate}", "-"])
+    argv
+}
+
+/// Turns sound into a signal, window by window.
+priv struct Ear {
+    detector: Detector
+    rate: u64
+    quiet: f64
+    window: u64
+    webrtc: bloodsubsync.webrtc.Vad
+    energy: bloodsubsync.energy.Vad
+    /// Bytes that do not fill a window yet.
+    rest: Vec<u8>
+    signal: Vec<f64>
+}
+
+priv fn Ear.new(s: Source) -> Ear {
+    Ear {
+        detector: s.detector, rate: s.frame_rate, quiet: s.quiet,
+        window: s.frame_rate / bloodsubsync.speech.SAMPLE_RATE * SAMPLE_BYTES,
+        webrtc: bloodsubsync.webrtc.Vad.new(), energy: bloodsubsync.energy.Vad.new(),
+        rest: [], signal: [],
+    }
+}
+
+priv fn Ear.hear(mut e: Ear, data: [u8]) {
+    let at: u64 = 0
+    if e.rest.len() > 0 {
+        at = std.num.min(e.window - e.rest.len(), data.len())
+        e.rest.push_bytes(data[0..at])
+        if e.rest.len() < e.window { return }
+        let full: Vec<u8> = std.mem.take(mut e.rest)
+        e.judge(full)
+    }
+    while at + e.window <= data.len() {
+        e.judge(data[at..at + e.window])
+        at += e.window
+    }
+    e.rest.push_bytes(data[at..data.len()])
+}
+
+priv fn Ear.judge(mut e: Ear, window: [u8]) {
+    if e.detector == .Webrtc {
+        let speech: bool = e.webrtc.is_speech(window, e.rate) ?? false
+        e.signal.push(if speech { 1.0 } else { e.quiet })
+    } else {
+        e.signal.push(e.quiet)
+        let ended: Option<bloodsubsync.energy.Stretch> = e.energy.push(bloodsubsync.energy.is_loud(window))
+        e.fill(ended)
+    }
+}
+
+priv fn Ear.fill(mut e: Ear, ended: Option<bloodsubsync.energy.Stretch>) {
+    if ended is .Some(s) { for i in s.from..std.num.min(s.to, e.signal.len()) { e.signal[i] = 1.0 } }
+}
+
+/// The signal of everything heard. A last window that is not full counts as well.
+priv fn Ear.finish(mut e: Ear) -> Vec<f64> {
+    if e.rest.len() >= SAMPLE_BYTES {
+        let last: Vec<u8> = std.mem.take(mut e.rest)
+        e.judge(last)
+    }
+    if e.detector == .Energy {
+        let ended: Option<bloodsubsync.energy.Stretch> = e.energy.finish()
+        e.fill(ended)
+    }
+    std.mem.take(mut e.signal)
+}
+
+/// The signal of the sound track.
+pub fn voice(s: Source) -> Vec<f64> needs { std.sys.Process, std.sys.Stdio, std.Log } fails { Error } {
+    let length: Option<f64> = duration(s)
+    if length is .None { std.Log.warn("ffprobe could not tell how long the reference is") }
+    let total: Option<f64> = if length is .Some(l) { .Some(std.f64.min(l - s.start_seconds.to_f64(), s.max_seconds ?? std.f64.INFINITY)) } else { .None }
+    let meter: bloodsubsync.progress.Meter = bloodsubsync.progress.Meter.new(s.progress, total)
+    let ear: Ear = Ear.new(s)
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: false, reset_sigpipe: true }
+    let child: std.sys.ReadPipeChild = std.sys.spawn_stdout_raw(command(s.listen()), options) catch { e => fail .CannotRun { program: s.ffmpeg.clone(), why: "$e" } }
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1 << 20)
+    let per_second: f64 = (s.frame_rate * SAMPLE_BYTES).to_f64()
+    loop {
+        buffer.clear()
+        let n: u64 = child.read_some(mut buffer) ?? 0
+        if n == 0 { break }
+        ear.hear(buffer.view_of())
+        meter.advance(n.to_f64() / per_second)
+    }
+    meter.finish()
+    let exit: Option<std.sys.Exit> = try std.sys.ReadPipeChild.close(move child)
+    let signal: Vec<f64> = ear.finish()
+    if signal.len() == 0 { fail .NoSound }
+    if !(exit is .Some(.Code { code: 0 })) { std.Log.warn("ffmpeg stopped with an error; the end of the reference may be missing") }
+    std.Log.info("total of speech segments: ${bloodsubsync.text.float_repr(bloodsubsync.speech.total(signal))}")
+    signal
+}
+
+/// What sampling a few segments needs to know.
+@derive(Copy)
+pub struct Sampling {
+    pub segments: i64 = 8
+    /// Leave out the first 30 and the last 60 seconds.
+    pub skip_edges: bool = false
+    /// Segments fetched at the same time.
+    pub workers: i64 = 4
+}
+
+/// Seconds in a segment.
+pub const SEGMENT: i64 = 60
+
+/// When the segments start, evenly spread over the file.
+pub fn segment_starts(total: f64, o: Sampling) -> Vec<i64> {
+    let length: f64 = SEGMENT.to_f64()
+    if total <= length { return [0] }
+    let low: f64 = if o.skip_edges { 30.0 } else { 0.0 }
+    let high: f64 = if o.skip_edges { total - 60.0 } else { total }
+    if high - low < length {
+        low = 0.0
+        high = total
+    }
+    let usable: f64 = high - low - length
+    let n: i64 = std.num.clamp(o.segments, 1, 100000)
+    if usable <= 0.0 || n == 1 { return [std.f64.max(0.0, std.f64.min(low, total - length)).to_i64()] }
+    let step: f64 = usable / (n - 1).to_f64()
+    let out: Vec<i64> = []
+    for i in 0..n {
+        let at: i64 = std.f64.round_ties_even(low + i.to_f64() * step).to_i64()
+        let start: i64 = std.num.clamp(at, 0, total.to_i64() - SEGMENT)
+        if out.len() == 0 || out[out.len() - 1] < start { out.push(start) }
+    }
+    out
+}
+
+/// The signal of a few segments, silent between them.
+pub fn sampled(s: Source, o: Sampling) -> Vec<f64> needs { std.sys.Process, std.Log } fails { Error } {
+    let total: f64 = duration(s) ?? { fail .NoDuration { path: s.path.clone() } }
+    let starts: Vec<i64> = segment_starts(total, o)
+    std.Log.info("multi-segment sync: sampling ${starts.len()} segment(s) of up to ${SEGMENT}s at $starts")
+    let commands: Vec<std.sys.RawCommand> = []
+    for start in starts {
+        let segment: Source = Source { start_seconds: start, max_seconds: .Some(SEGMENT.to_f64()), ..s.clone() }
+        commands.push(command(segment.listen()))
+    }
+    let signal: Vec<f64> = Vec.filled((total * 100.0).to_u64() + 2, 0.0)
+    let heard: Vec<std.sys.BytesOutput> = outputs(commands, std.num.clamp(o.workers, 1, 64).to_u64(), s.ffmpeg)?
+    for i in 0..starts.len() {
+        let ear: Ear = Ear.new(s)
+        ear.hear(heard[i].stdout)
+        let part: Vec<f64> = ear.finish()
+        if part.len() == 0 { std.Log.warn("failed to extract segment at ${starts[i]}s") }
+        let from: u64 = starts[i].to_u64() * bloodsubsync.speech.SAMPLE_RATE
+        for j in 0..part.len() { if from + j < signal.len() { signal[from + j] = part[j] } }
+    }
+    if !signal.any({ x => x > 0.0 }) { fail .NoSegmentSound }
+    std.Log.info("total of speech segments: ${bloodsubsync.text.float_repr(bloodsubsync.speech.total(signal))}")
+    signal
+}
+
+/// The signal of image subtitles (PGS): their container knows when each picture is shown.
+pub fn images(s: Source, stream: Option<str>) -> Vec<f64> needs { std.sys.Process, std.Log } fails { Error, bloodsubsync.speech.TooLong } {
+    let chosen: str = stream.clone() ?? first_images(s) ?? { fail .NoImageSubtitles { path: s.path.clone() } }
+    std.Log.info("reading PGS timings for stream $chosen from ${s.path}...")
+    let bare: str = if chosen.starts_with("0:") { chosen[2..chosen.len()].clone() } else { chosen.clone() }
+    let shown: Vec<(f64, f64)> = []
+    for line in probe(s, ["-select_streams", bare, "-show_entries", "packet=pts_time,duration_time,size"]) ?? [] {
+        let start: f64 = bloodsubsync.text.parse_float(field(line, "pts_time") ?? "") ?? { continue }
+        let length: f64 = bloodsubsync.text.parse_float(field(line, "duration_time") ?? "") ?? { continue }
+        let size: i64 = bloodsubsync.text.parse_int(field(line, "size") ?? "") ?? { continue }
+        // Smaller packets only wipe the picture.
+        if size > 50 { shown.push((start, start + length)) }
+    }
+    if shown.len() == 0 { fail .NoImageTimes { path: s.path.clone(), stream: chosen } }
+    std.Log.info("found ${shown.len()} PGS subtitle segments")
+    let signal: Vec<f64> = bloodsubsync.speech.from_seconds(shown, s.start_seconds.to_f64())?
+    std.Log.info("total PGS subtitle frames: ${bloodsubsync.speech.total(signal).to_u64()}")
+    signal
+}
+
+priv fn first_images(s: Source) -> Option<str> needs { std.sys.Process, std.Log } {
+    let lines: Vec<str> = probe(s, ["-select_streams", "s", "-show_entries", "stream=index,codec_name"])?
+    for i in 0..lines.len() {
+        if field(lines[i], "codec_name") is .Some(c) && c == "hdmv_pgs_subtitle" {
+            std.Log.info("auto-detected PGS stream: 0:s:$i (ffmpeg stream index ${field(lines[i], "index") ?? "?"})")
+            return .Some("0:s:$i")
+        }
+    }
+    .None
+}
+
+/// Copies the sound of a remote file to `path`, so that a shaky connection hurts only once.
+pub fn copy_sound(s: Source, path: str) -> bool needs { std.sys.Process, std.sys.Fs, std.Log } fails { Error } {
+    std.Log.info("extracting audio from remote reference to $path...")
+    let argv: Vec<str> = [s.ffmpeg.clone(), "-loglevel", "fatal", "-nostdin", "-y", "-i", s.path.clone(), "-vn", "-acodec", "copy"]
+    if s.max_seconds is .Some(m) {
+        // From the very beginning, for the start is looked up in the copy.
+        add(mut argv, ["-t", bloodsubsync.time.clock(bloodsubsync.time.from_seconds(s.start_seconds.to_f64() + m))])
+    }
+    argv.push(path.clone())
+    let o: std.sys.BytesOutput = output(argv)?
+    let copy: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let size: u64 = if copy is .Some(c) { c.len } else { 0 }
+    if succeeded(o) && size > 0 { return true }
+    std.Log.warn("audio extraction failed; falling back to streaming the reference directly")
+    false
+}
+
+/// The bytes behind a URL. ffmpeg brings them, for it speaks every protocol a reference may use.
+pub fn fetch(ffmpeg: str, url: str) -> Vec<u8> needs { std.sys.Process } fails { Error } {
+    let o: std.sys.BytesOutput = output([ffmpeg.clone(), "-loglevel", "fatal", "-nostdin", "-f", "data", "-i", url.clone(), "-map", "0", "-c", "copy", "-f", "data", "-"])?
+    if !succeeded(o) { fail .CannotFetch { url: url.clone() } }
+    o.stdout
+}

@@ -1,0 +1,13 @@
+/// Files for others to use: `std.sys.Fs.write` makes them private to the owner.
+namespace bloodsubsync.files
+
+/// Readable and writable for everybody whom the umask does not keep out.
+priv const SHARED: u32 = 0o666
+
+/// Puts `data` into `path`, replacing what is there.
+pub fn write(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, SHARED)?
+    let done: std.Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(e) { fail e.clone() }
+}

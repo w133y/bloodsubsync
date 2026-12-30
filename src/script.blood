@@ -1,0 +1,286 @@
+/// Styled subtitles, the shared model behind the SubStation, WebVTT and MicroDVD readers and
+/// writers. Text keeps its SubStation override tags (`{\i1}`, `\N`) in every one of them.
+namespace bloodsubsync.script
+
+/// The formats read by content, whatever the file is called.
+@derive(Copy, Eq, Show)
+pub enum Format { SubRip, Ass, Ssa, WebVtt, MicroDvd, Mpl2, Tmp }
+
+/// One line of the `[V4+ Styles]` section. Colors are `0xAABBGGRR`.
+pub struct Style {
+    pub fontname: str = "Arial"
+    pub fontsize: f64 = 20.0
+    pub primary: u32 = 0x00FFFFFF
+    pub secondary: u32 = 0x000000FF
+    pub tertiary: u32 = 0
+    pub outline_color: u32 = 0
+    pub back: u32 = 0
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strikeout: bool = false
+    pub scale_x: f64 = 100.0
+    pub scale_y: f64 = 100.0
+    pub spacing: f64 = 0.0
+    pub angle: f64 = 0.0
+    pub border_style: i64 = 1
+    pub outline: f64 = 2.0
+    pub shadow: f64 = 2.0
+    /// Position on the numeric keypad: 2 is bottom centre, 7 top left.
+    pub alignment: i64 = 2
+    pub margin_l: i64 = 10
+    pub margin_r: i64 = 10
+    pub margin_v: i64 = 10
+    pub alpha_level: i64 = 0
+    pub encoding: i64 = 1
+}
+
+pub struct NamedStyle {
+    pub name: str
+    pub style: Style
+}
+
+pub struct Event {
+    pub comment: bool = false
+    pub marked: bool = false
+    pub layer: i64 = 0
+    pub style: str = "Default"
+    pub name: str = ""
+    pub margin_l: i64 = 0
+    pub margin_r: i64 = 0
+    pub margin_v: i64 = 0
+    pub effect: str = ""
+    pub text: str = ""
+}
+
+/// `key: value` from the `[Script Info]` section.
+pub struct Info {
+    pub key: str
+    pub value: str
+}
+
+/// An embedded font, kept in its uuencoded lines.
+pub struct Font {
+    pub name: str
+    pub lines: Vec<str>
+}
+
+pub struct Script {
+    /// One span for every event, in file order.
+    pub spans: Vec<bloodsubsync.time.Span>
+    pub events: Vec<Event>
+    pub styles: Vec<NamedStyle>
+    pub info: Vec<Info>
+    pub fonts: Vec<Font>
+    /// Frames per second, for the formats that count in frames.
+    pub fps: Option<f64>
+}
+
+pub enum Error {
+    /// The content matches none of the formats read here, or more than one.
+    UnknownFormat,
+    BadTimestamp { text: str },
+    /// A MicroDVD file has to declare its frame rate as `{1}{1}25`.
+    UnknownFps,
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .UnknownFormat => out.push("could not recognize the subtitle format from its content"),
+            .BadTimestamp { text } => out.push("failed to parse timestamp: ${bloodsubsync.text.quoted(text)}"),
+            .UnknownFps => out.push("Framerate was not specified and cannot be read from the MicroDVD file."),
+        }
+    }
+}
+
+/// An empty script with the style and headers a player expects.
+pub fn Script.new() -> Script {
+    Script {
+        spans: [],
+        events: [],
+        styles: [NamedStyle { name: "Default", style: Style {} }],
+        info: [
+            Info { key: "WrapStyle", value: "0" },
+            Info { key: "ScaledBorderAndShadow", value: "yes" },
+            Info { key: "Collisions", value: "Normal" },
+        ],
+        fonts: [],
+        fps: .None,
+    }
+}
+
+pub fn Script.style_at(s: Script, name: str) -> Option<u64> {
+    for i in 0..s.styles.len() {
+        if s.styles[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Script.push(mut s: Script, start_ms: i64, end_ms: i64, move event: Event) {
+    s.spans.push(bloodsubsync.time.Span { start: start_ms * bloodsubsync.time.MILLISECOND, end: end_ms * bloodsubsync.time.MILLISECOND })
+    s.events.push(event)
+}
+
+/// The lines of `text`, without an empty one after the last line break.
+pub fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let end: u64 = text.find_from("\n", from) ?? text.len()
+        out.push(text[from..end].clone())
+        from = end + 1
+    }
+    out
+}
+
+/// What override tags can say about a run of text that the plain formats can still express.
+@derive(Copy, Eq)
+pub struct Look {
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strikeout: bool = false
+    pub drawing: bool = false
+}
+
+/// A piece of an event between two `{...}` blocks: `text[from..to]`.
+@derive(Copy)
+pub struct Run {
+    pub from: u64
+    pub to: u64
+    pub look: Look
+}
+
+priv fn look_of(style: Style) -> Look {
+    Look { italic: style.italic, underline: style.underline, strikeout: style.strikeout }
+}
+
+/// The look events of the style called `name` start with.
+priv fn base_look(s: Script, name: str) -> Look {
+    if s.style_at(name) is .Some(i) { look_of(s.styles[i].style) } else { Look {} }
+}
+
+@inline
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == ' ' }
+
+/// Applies the tags inside one `{...}` block to `look`.
+priv fn apply_tags(s: Script, block: str, base: Look, look: Look) -> Look {
+    let b: [u8] = block
+    let now: Look = look
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        if b[i] != 0x5C {
+            i += 1
+            continue
+        }
+        let tag: u8 = b[i + 1]
+        if tag == 'r' {
+            let end: u64 = i + 2
+            while end < b.len() && is_name_byte(b[end]) { end += 1 }
+            if end == i + 2 { now = base } else if s.style_at(block[i + 2..end]) is .Some(k) { now = look_of(s.styles[k].style) }
+            i = end
+            continue
+        }
+        let digit: bool = i + 2 < b.len() && bloodsubsync.text.is_digit(b[i + 2])
+        if !digit {
+            i += 1
+            continue
+        }
+        let on: bool = b[i + 2] == '1'
+        if tag == 'i' { now.italic = on }
+        else if tag == 'u' { now.underline = on }
+        else if tag == 's' { now.strikeout = on }
+        else if tag == 'p' { now.drawing = b[i + 2] != '0' }
+        i += 2
+    }
+    now
+}
+
+/// Splits `text` at its override blocks.
+priv fn runs_of(s: Script, text: str, base: Look) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let look: Look = base
+    let from: u64 = 0
+    while true {
+        let open: u64 = text.find_from("{", from) ?? text.len()
+        let close: u64 = text.find_from("}", open) ?? text.len()
+        if close == text.len() {
+            out.push(Run { from, to: text.len(), look })
+            return out
+        }
+        out.push(Run { from, to: open, look })
+        look = apply_tags(s, text[open..close + 1], base, look)
+        from = close + 1
+    }
+    out
+}
+
+/// Whether `e` is text a viewer reads, rather than a comment or a vector drawing.
+priv fn is_text(s: Script, e: Event) -> bool {
+    if e.comment { return false }
+    if !e.text.contains("\\p") { return true }
+    for r in runs_of(s, e.text, Look {}) {
+        if r.look.drawing { return false }
+    }
+    true
+}
+
+/// `\h`, `\n` and `\N` as the white space they stand for.
+priv fn plain_breaks(text: str) -> str {
+    let a: str = bloodsubsync.text.replaced(text, "\\h", " ")
+    let b: str = bloodsubsync.text.replaced(a, "\\n", "\n")
+    bloodsubsync.text.replaced(b, "\\N", "\n")
+}
+
+/// Recognizes the format from the first 10000 characters, `.None` when none or several fit.
+pub fn detect(text: str) -> Option<Format> {
+    let head: str = first_chars(text, 10000).to_owned()
+    let found: Vec<Format> = []
+    let folded: str = std.text.ascii_lower_str(head)
+    if folded.contains("v4+ styles") { found.push(.Ass) } else if folded.contains("v4 styles") { found.push(.Ssa) }
+    let start: view str = head[bloodsubsync.text.skip_space(head, 0)..head.len()]
+    let vtt: bool = start.starts_with("WEBVTT")
+    if vtt { found.push(.WebVtt) }
+    let plain: bool = !head.contains("[Script Info]") && !head.contains("[V4+ Styles]")
+    let subrip: bool = false
+    let microdvd: bool = false
+    let mpl2: bool = false
+    let tmp: bool = false
+    for line in head.split("\n") {
+        if plain && !vtt && !subrip { subrip = stamps_in(line, false).count == 2 }
+        if !microdvd { microdvd = microdvd_line(line) is .Some }
+        if !mpl2 { mpl2 = mpl2_line(line) is .Some }
+        if plain && !tmp { tmp = tmp_line(line) is .Some }
+    }
+    if subrip { found.push(.SubRip) }
+    if microdvd { found.push(.MicroDvd) }
+    if mpl2 { found.push(.Mpl2) }
+    if tmp { found.push(.Tmp) }
+    if found.len() == 1 { .Some(found[0]) } else { .None }
+}
+
+priv fn first_chars(text: str, limit: u64) -> view str {
+    let n: u64 = 0
+    let s: [u8] = text
+    for i in 0..s.len() {
+        // continuation bytes belong to the character before them
+        if s[i] & 0xC0 == 0x80 { continue }
+        if n == limit { return text[0..i] }
+        n += 1
+    }
+    text[0..text.len()]
+}
+
+/// Reads a file of any format recognized by `detect`.
+pub fn parse(text: str) -> Script fails { Error } {
+    let format: Format = detect(text) ?? { fail .UnknownFormat }
+    match format {
+        .Ass => parse_substation(text, false)?,
+        .Ssa => parse_substation(text, true)?,
+        .SubRip => parse_stamped(text, false),
+        .WebVtt => parse_stamped(text, true),
+        .MicroDvd => parse_microdvd(text)?,
+        .Mpl2 => parse_mpl2(text),
+        .Tmp => parse_tmp(text),
+    }
+}

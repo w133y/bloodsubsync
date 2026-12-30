@@ -1,0 +1,140 @@
+/// Alignment that may change along the way, after alass (https://github.com/kaegi/alass): every cue
+/// gets its own offset, and each change between neighbours costs a penalty. It mends commercial
+/// breaks, scenes added or cut, and two discs joined in one file.
+namespace bloodsubsync.split
+
+/// The widest band around a cue whose speech counts against it: two seconds.
+priv const MAX_GUARD: f64 = 200.0
+
+/// The cue before it kept its offset.
+priv const KEPT: u32 = 0xFFFFFFFF
+
+@derive(Copy)
+pub struct Options {
+    /// What a change of offset costs, in samples of overlap.
+    pub penalty: f64
+    /// The share of the speech just outside a cue that is charged to it.
+    pub length_penalty: f64
+    /// Offsets are tried up to this many samples either way.
+    pub max_offset: u64
+    /// Offsets tried for every sample.
+    pub subsample: u64
+}
+
+pub struct Offsets {
+    /// One offset in samples for every cue.
+    pub samples: Vec<f64>
+    pub score: f64
+}
+
+/// Total speech up to any point of the reference, whole or not.
+priv struct Prefix {
+    priv sums: Vec<f64>
+}
+
+@inline
+priv fn Prefix.at(p: Prefix, position: f64) -> f64 {
+    let last: f64 = (p.sums.len() - 1).to_f64()
+    let pos: f64 = if position < 0.0 { 0.0 } else if position > last { last } else { position }
+    let lo: u64 = std.num.min(pos.to_u64(), p.sums.len() - 2)
+    let part: f64 = pos - lo.to_f64()
+    p.sums[lo] * (1.0 - part) + p.sums[lo + 1] * part
+}
+
+/// The offsets that cover the most reference speech. `spoken[i]` is false for cues without speech,
+/// which follow their neighbours for free.
+pub fn offsets(reference: [f64], spans: [bloodsubsync.time.Span], spoken: [bool], start_seconds: f64, o: Options) -> Offsets {
+    let n: u64 = spans.len()
+    if n == 0 { return Offsets { samples: [], score: 0.0 } }
+    let half: f64 = o.max_offset.to_f64()
+    let step: f64 = 1.0 / o.subsample.to_f64()
+    let count: u64 = 2 * o.max_offset * o.subsample + 1
+
+    // flat ends keep every shifted lookup inside
+    let pad: u64 = o.max_offset + 202
+    let total: f64 = 0.0
+    let sums: Vec<f64> = Vec.filled(pad + 1, 0.0)
+    for x in reference {
+        if x > 0.0 { total += 1.0 }
+        sums.push(total)
+    }
+    for _ in 0..pad { sums.push(total) }
+    let prefix: Prefix = Prefix { sums }
+
+    let best: Vec<f64> = Vec.filled(count, 0.0)
+    let came_from: Vec<u32> = Vec.filled(n * count, KEPT)
+    for i in 0..n {
+        if i > 0 {
+            let top: u64 = argmax(best)
+            let jump: f64 = best[top] - o.penalty
+            for k in 0..count {
+                if jump > best[k] {
+                    best[k] = jump
+                    came_from[i * count + k] = top.to_u32()
+                }
+            }
+        }
+        if !spoken[i] { continue }
+        let begin: f64 = (bloodsubsync.time.to_seconds(spans[i].start) - start_seconds) * 100.0
+        let length: f64 = (bloodsubsync.time.to_seconds(spans[i].end) - bloodsubsync.time.to_seconds(spans[i].start)) * 100.0
+        let finish: f64 = begin + length
+        let guard: f64 = std.f64.min(finish - begin, MAX_GUARD)
+        for k in 0..count {
+            let offset: f64 = -half + step * k.to_f64()
+            let from: f64 = begin + offset + pad.to_f64()
+            let to: f64 = finish + offset + pad.to_f64()
+            let before: f64 = prefix.at(from)
+            let after: f64 = prefix.at(to)
+            let gain: f64 = after - before
+            if o.length_penalty != 0.0 && guard > 0.0 {
+                let outside: f64 = (before - prefix.at(from - guard)) + (prefix.at(to + guard) - after)
+                gain -= o.length_penalty * outside
+            }
+            best[k] = gain + best[k]
+        }
+    }
+
+    let at: u64 = argmax(best)
+    let score: f64 = best[at]
+    let samples: Vec<f64> = Vec.filled(n, 0.0)
+    for back in 0..n {
+        let i: u64 = n - 1 - back
+        samples[i] = -half + step * at.to_f64()
+        let from: u32 = came_from[i * count + at]
+        if from != KEPT { at = from.to_u64() }
+    }
+    Offsets { samples, score }
+}
+
+/// The first of the highest values.
+priv fn argmax(xs: [f64]) -> u64 {
+    let at: u64 = 0
+    for i in 1..xs.len() {
+        if xs[i] > xs[at] { at = i }
+    }
+    at
+}
+
+/// A run of cues that share an offset.
+@derive(Copy)
+pub struct Segment {
+    pub cues: u64
+    pub offset: f64
+}
+
+pub fn segments(offsets: [f64]) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    for x in offsets {
+        let last: u64 = out.len()
+        if last > 0 && out[last - 1].offset == x { out[last - 1].cues += 1 } else { out.push(Segment { cues: 1, offset: x }) }
+    }
+    out
+}
+
+/// The middle value, or the mean of the two in the middle.
+pub fn median(values: [f64]) -> f64 requires values.len() > 0 {
+    let sorted: Vec<f64> = values.to_vec()
+    sorted.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let mid: u64 = sorted.len() / 2
+    if sorted.len() % 2 == 1 { sorted[mid] } else { (sorted[mid - 1] + sorted[mid]) / 2.0 }
+}

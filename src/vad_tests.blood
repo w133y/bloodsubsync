@@ -1,0 +1,65 @@
+/// Both detectors on made-up sound.
+namespace bloodsubsync.webrtc
+
+/// 10 ms windows of a saw tooth with noise, whose loudness keeps changing.
+priv fn sound(rate: u64, windows: u64) -> Vec<Vec<u8>> {
+    let volumes: [i64; 8] = [0, 3, 1, 8, 2, 0, 14, 1]
+    let state: u64 = 1
+    let at: u64 = 0
+    let out: Vec<Vec<u8>> = []
+    for w in 0..windows {
+        let volume: i64 = volumes[w * w / 50 % 8]
+        let pcm: Vec<u8> = []
+        for _ in 0..rate / 100 {
+            state = (state * 1103515245 + 12345) % 2147483648
+            let noise: i64 = (state / 65536 % 2001).to_i64() - 1000
+            let saw: i64 = (at * 300000 / rate % 2000).to_i64() - 1000
+            at += 1
+            let sample: i64 = std.i64.div_floor(saw * volume, 4) + std.i64.div_floor(noise * (1 + volume), 40)
+            pcm.push((sample & 0xFF).to_u8())
+            pcm.push(((sample >> 8) & 0xFF).to_u8())
+        }
+        out.push(pcm)
+    }
+    out
+}
+
+/// How long the answers stay the same, starting with the windows without speech.
+priv fn runs(rate: u64) -> Vec<u64> {
+    let v: Vad = Vad.new()
+    let out: Vec<u64> = [0]
+    let now: bool = false
+    for pcm in sound(rate, 150) {
+        if v.is_speech(pcm, rate) != .Some(now) {
+            now = !now
+            out.push(0)
+        }
+        out[out.len() - 1] += 1
+    }
+    out
+}
+
+test "the answers are those of the C library" {
+    assert runs(8000) == [8, 67, 1, 24, 8, 24, 1, 17]
+    assert runs(16000) == [8, 67, 1, 74]
+    assert runs(32000) == [8, 142]
+    assert runs(48000) == [8, 142]
+}
+
+test "other rates and lengths have no answer" {
+    let v: Vad = Vad.new()
+    let silence: Vec<u8> = Vec.filled(882, 0)
+    assert v.is_speech(silence, 44100) is .None
+    assert v.is_speech(silence[0..100], 16000) is .None
+}
+
+test "a stretch takes in pauses of up to a quarter of a second, the last one too" {
+    let v: bloodsubsync.energy.Vad = bloodsubsync.energy.Vad.new()
+    let found: Vec<bloodsubsync.energy.Stretch> = []
+    for i in 0..300 {
+        let loud: bool = i >= 10 && i < 40 || i >= 60 && i < 100 || i >= 200 && i < 210
+        if v.push(loud) is .Some(s) { found.push(s) }
+    }
+    if v.finish() is .Some(s) { found.push(s) }
+    assert found == [bloodsubsync.energy.Stretch { from: 10, to: 125 }, bloodsubsync.energy.Stretch { from: 200, to: 235 }]
+}

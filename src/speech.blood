@@ -1,0 +1,131 @@
+/// Speech signals: 100 samples a second, 1 where somebody talks and 0 where nobody does.
+namespace bloodsubsync.speech
+
+pub const SAMPLE_RATE: u64 = 100
+
+/// The longest timeline worth a signal, two weeks. Damaged timestamps can claim centuries.
+priv const MAX_SECONDS: f64 = 1_209_600.0
+
+/// The last cue ends too late for a signal to be built.
+@derive(Copy, Eq)
+pub struct TooLong {
+    pub seconds: f64
+}
+
+impl std.Show for TooLong {
+    fn show(e: TooLong, mut out: str) {
+        out.push("the subtitles run for ${bloodsubsync.text.fixed(e.seconds, 0)} seconds; their timestamps look damaged")
+    }
+}
+
+/// Brackets that mark a whole cue as a description of sounds.
+priv const BRACKETS: [(str, str); 6] = [("(", ")"), ("{", "}"), ("[", "]"), ("（", "）"), ("【", "】"), ("「", "」")]
+
+priv const MUSIC: [str; 6] = ["♪", "♫", "♬", "♩", "🎵", "🎶"]
+
+/// `<...>` tags carry no speech.
+priv fn without_markup(text: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    while from < text.len() {
+        let open: u64 = text.find_from("<", from) ?? text.len()
+        out.push(text[from..open])
+        if open == text.len() { break }
+        let close: u64 = if open + 1 < text.len() && text.byte(open + 1) != '>' { text.find_from(">", open) ?? text.len() } else { text.len() }
+        if close == text.len() {
+            out.push("<")
+            from = open + 1
+        } else {
+            from = close + 1
+        }
+    }
+    out
+}
+
+/// Whether nothing in `s` but notes and white space.
+priv fn is_music(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let w: u64 = bloodsubsync.text.space_width(s, i)
+        for note in MUSIC {
+            if std.text.matches_at(s, i, note) { w = note.len() }
+        }
+        if w == 0 { return false }
+        i += w
+    }
+    true
+}
+
+/// Whether a cue is something other than speech: empty, in brackets, music, or, at either end of
+/// the file (`edge`), credits.
+pub fn is_metadata(text: str, edge: bool) -> bool {
+    let bare: str = without_markup(text)
+    let s: view str = bloodsubsync.text.strip(bare)
+    if s.len() == 0 { return true }
+    for (open, close) in BRACKETS {
+        if s.starts_with(open) && s.ends_with(close) { return true }
+    }
+    if is_music(s) { return true }
+    edge && (std.text.lower(bare).contains("english") || s.contains(" - "))
+}
+
+/// A signal of `seconds` without any speech.
+priv fn silence(seconds: f64) -> Vec<f64> fails { TooLong } {
+    if !(seconds <= MAX_SECONDS) { fail TooLong { seconds } }
+    Vec.filled((seconds * 100.0).to_u64() + 2, 0.0)
+}
+
+/// Marks `from..to`, as far as it lies within the signal.
+priv fn mark(mut signal: Vec<f64>, from: i64, to: i64, level: f64) {
+    let end: u64 = std.num.clamp(to, 0, signal.len().to_i64()).to_u64()
+    for i in std.num.max(from, 0).to_u64()..end { signal[i] = level }
+}
+
+/// The nearest sample, halves to even.
+@inline
+priv fn sample_at(seconds: f64) -> i64 { std.f64.round_ties_even(seconds * 100.0).to_i64() }
+
+/// The signal of cues shown at `spans`, counted from `start_seconds`; `spoken[i]` is false for cues
+/// without speech. A `ratio` above one, by which the spans were stretched, lowers the level so that
+/// longer cues earn no more than the original ones.
+pub fn from_spans(spans: [bloodsubsync.time.Span], spoken: [bool], start_seconds: f64, ratio: f64) -> Vec<f64> fails { TooLong } {
+    let last: f64 = 0.0
+    for span in spans { last = std.f64.max(last, bloodsubsync.time.to_seconds(span.end)) }
+    let signal: Vec<f64> = silence(last)?
+    let level: f64 = std.f64.min(1.0 / ratio, 1.0)
+    for i in 0..spans.len() {
+        if !spoken[i] { continue }
+        let start: f64 = bloodsubsync.time.to_seconds(spans[i].start)
+        let from: i64 = sample_at(start - start_seconds)
+        mark(mut signal, from, from + sample_at(bloodsubsync.time.to_seconds(spans[i].end) - start), level)
+    }
+    signal
+}
+
+/// The signal of captions on screen from one second to another, as read from a container.
+pub fn from_seconds(captions: [(f64, f64)], start_seconds: f64) -> Vec<f64> fails { TooLong } {
+    let last: f64 = 0.0
+    for (_, end) in captions { last = std.f64.max(last, end) }
+    let signal: Vec<f64> = silence(last)?
+    for (start, end) in captions { mark(mut signal, sample_at(start - start_seconds), sample_at(end - start_seconds), 1.0) }
+    signal
+}
+
+/// Samples from the first speech to the last, `.None` when there is none.
+pub fn extent(signal: [f64]) -> Option<u64> {
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for i in 0..signal.len() {
+        if signal[i] > 0.5 {
+            if first is .None { first = .Some(i) }
+            last = i
+        }
+    }
+    .Some(last - first?)
+}
+
+pub fn total(signal: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for x in signal { sum += x }
+    sum
+}

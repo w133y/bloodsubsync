@@ -1,0 +1,19 @@
+namespace bloodsubsync.reference
+
+test "paths are taken apart at the last dot" {
+    assert stem("/films/a.b/movie.en.srt") == "/films/a.b/movie.en"
+    assert stem("/films/a.b/movie") == "/films/a.b/movie"
+    assert extension("movie.SRT") == "SRT"
+    assert extension("movie") == ""
+}
+
+test "URLs are told from files" {
+    assert is_remote("https://example.com/a.mkv")
+    assert !is_remote("/http/a.mkv")
+}
+
+test "saved speech is known by its extension" {
+    assert is_array("a.npz")
+    assert is_array("a.npy")
+    assert !is_array("a.srt")
+}

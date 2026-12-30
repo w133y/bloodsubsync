@@ -1,0 +1,226 @@
+/// Brings subtitle files in line with a reference.
+namespace bloodsubsync.sync
+
+pub struct Error {
+    pub why: str
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) { out.push(e.why) }
+}
+
+/// Framerates that get mixed up: 23.976, 24 and 25 pictures a second.
+priv const MIXED_UP: [f64; 3] = [24.0 / 23.976, 25.0 / 23.976, 25.0 / 24.0]
+
+/// The subtitles stretched by a ratio, and where they fit best.
+priv struct Candidate {
+    ratio: f64
+    spans: Vec<bloodsubsync.time.Span>
+    offset: i64
+    score: f64
+}
+
+/// Reads a file, or standard input without a path.
+priv fn read_all(path: Option<str>) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if path is .Some(p) { return std.sys.Fs.read(p) catch { e => fail Error { why: "$e" } } }
+    let bytes: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(1 << 30) catch { e => fail Error { why: "$e" } }
+    bytes.view_of().to_vec()
+}
+
+/// Writes a file, or standard output without a path.
+priv fn write_all(path: Option<str>, data: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if path is .Some(p) { bloodsubsync.files.write(p, data) catch { e => fail Error { why: "$e" } } } else { std.sys.Stdio.write_out(data) catch { e => fail Error { why: "$e" } } }
+}
+
+/// Writes `subs` with its cues at `spans`, in the format the output is named after.
+priv fn write(a: bloodsubsync.cli.Args, subs: bloodsubsync.subtitles.Subtitles, spans: [bloodsubsync.time.Span], input: Option<str>, output: Option<str>) needs { std.sys.Fs, std.sys.Stdio, std.Log } fails { Error } {
+    let extension: str = bloodsubsync.reference.extension(output.clone() ?? "")
+    if extension.len() == 0 { extension = bloodsubsync.reference.extension(input.clone() ?? "input.srt") }
+    let text: str = subs.compose(spans, extension) catch { e => fail Error { why: "$e" } }
+    let charset: bloodsubsync.charset.Charset = if a.output_encoding == "same" { subs.charset } else { bloodsubsync.charset.find(a.output_encoding) catch { e => fail Error { why: "$e" } } }
+    write_all(output, bloodsubsync.charset.encode(text, charset) catch { e => fail Error { why: "$e" } })?
+}
+
+/// Where the subtitles read from `input` go.
+priv fn output_of(a: bloodsubsync.cli.Args, input: Option<str>, beside: bool) -> Option<str> {
+    if a.overwrite_input { return input.clone() }
+    if beside && input is .Some(i) { return .Some("${bloodsubsync.reference.stem(i)}.synced.srt") }
+    a.output.clone()
+}
+
+/// Synchronizes every input and tells whether all went well. With `beside` the outputs go next to the
+/// inputs.
+pub fn all(a: bloodsubsync.cli.Args, beside: bool, mut reference: bloodsubsync.reference.Reference) -> bool needs { std.sys.Fs, std.sys.Stdio, std.Log } {
+    let inputs: Vec<Option<str>> = []
+    for i in a.inputs.clone() ?? [] { inputs.push(.Some(i.clone())) }
+    if inputs.len() == 0 {
+        std.Log.info("extracting speech segments from stdin...")
+        inputs.push(.None)
+    } else {
+        std.Log.info("extracting speech segments from subtitles file(s) ${std.text.join(a.inputs.clone() ?? [], ", ")}...")
+    }
+    let good: bool = true
+    for input in inputs {
+        try {
+            if !one(a, input, output_of(a, input, beside), mut reference)? { good = false }
+        } catch {
+            e => {
+                good = false
+                std.Log.error("failed to sync ${input.clone() ?? "stdin"}: $e")
+            },
+        }
+    }
+    good
+}
+
+/// Returns whether the subtitles match the reference; those that do not are written all the same.
+priv fn one(a: bloodsubsync.cli.Args, input: Option<str>, output: Option<str>, mut reference: bloodsubsync.reference.Reference) -> bool needs { std.sys.Fs, std.sys.Stdio, std.Log } fails { Error } {
+    let named: str = if input is .Some(i) { bloodsubsync.reference.extension(i) } else { "srt" }
+    let kind: bloodsubsync.subtitles.Kind = bloodsubsync.subtitles.Kind.of(named) ?? { fail Error { why: "unsupported format: $named" } }
+    let o: bloodsubsync.subtitles.Options = bloodsubsync.subtitles.Options { encoding: a.encoding.clone(), max_seconds: a.max_subtitle_seconds, start_seconds: a.start_seconds, strict: a.strict }
+    let data: Vec<u8> = read_all(input)?
+    let subs: bloodsubsync.subtitles.Subtitles = bloodsubsync.subtitles.read(data, kind, o) catch { e => fail Error { why: "$e" } }
+    let searching: bool = reference.known && !a.skip_sync
+    if subs.spans.len() == 0 { fail Error { why: "no subtitles found" } }
+    if searching && !subs.spoken.any({ x => x }) { fail Error { why: "none of the subtitles is speech" } }
+    let candidates: Vec<Candidate> = if searching {
+        fit(a, subs, mut reference)?
+    } else {
+        std.Log.info("computing alignments...")
+        [Candidate { ratio: 1.0, spans: subs.spans.clone(), offset: 0, score: 0.0 }]
+    }
+    let best: u64 = 0
+    for i in 1..candidates.len() { if candidates[i].score > candidates[best].score { best = i } }
+    let score: f64 = candidates[best].score
+    let offset: f64 = candidates[best].offset.to_f64() / 100.0 + a.apply_offset_seconds
+    std.Log.info("...done")
+    std.Log.info("score: ${bloodsubsync.text.fixed(score, 3)}")
+    std.Log.info("offset seconds: ${bloodsubsync.text.fixed(offset, 3)}")
+    std.Log.info("framerate scale factor: ${bloodsubsync.text.fixed(candidates[best].ratio, 3)}")
+    if a.skip_sync_on_low_quality {
+        let doubts: Vec<str> = distrust(a, score, offset, candidates[best].ratio)
+        if doubts.len() > 0 {
+            std.Log.warn("low-quality alignment (${std.text.join(doubts, "; ")}); leaving subtitles unmodified")
+            std.Log.info("writing original (unsynced) output to ${output.clone() ?? "stdout"}")
+            write(a, subs, subs.spans, input, output)?
+            return false
+        }
+    }
+    let offsets: Vec<f64> = Vec.filled(subs.spans.len(), offset)
+    if a.split_penalty is .Some(penalty) && searching {
+        let (at, samples) = split(a, penalty, subs, candidates, reference.speech.speech())
+        if at != best {
+            std.Log.info("split search preferred framerate scale ${bloodsubsync.text.fixed(candidates[at].ratio, 3)} (single-offset search had chosen ${bloodsubsync.text.fixed(candidates[best].ratio, 3)})")
+            best = at
+        }
+        offsets = Vec.from_fn(samples.len(), { i => samples[i] / 100.0 + a.apply_offset_seconds })
+        if offsets.len() > 0 { offset = bloodsubsync.split.median(offsets) }
+    }
+    let spans: Vec<bloodsubsync.time.Span> = bloodsubsync.subtitles.shifted(candidates[best].spans, offsets)
+    if a.suppress_output_if_offset_less_than is .Some(least) && offset < least {
+        std.Log.warn("suppressing output because offset ${bloodsubsync.text.float_repr(offset)} was less than suppression threshold ${bloodsubsync.text.float_repr(least)}")
+        return score >= 0.0
+    }
+    std.Log.info("writing output to ${output.clone() ?? "stdout"}")
+    if a.merge_with_reference {
+        if reference.subtitles is .Some(r) {
+            let both: bloodsubsync.subtitles.Subtitles = bloodsubsync.subtitles.merged(r, subs, spans) catch { e => fail Error { why: "$e" } }
+            write(a, both, both.spans, input, output)?
+            return score >= 0.0
+        }
+        fail Error { why: "there is no reference to merge with" }
+    }
+    write(a, subs, spans, input, output)?
+    score >= 0.0
+}
+
+/// Tries every framerate ratio worth a try.
+priv fn fit(a: bloodsubsync.cli.Args, subs: bloodsubsync.subtitles.Subtitles, mut reference: bloodsubsync.reference.Reference) -> Vec<Candidate> needs { std.Log } fails { Error } {
+    let reach: u64 = std.f64.min(std.f64.abs(a.max_offset_seconds) * 100.0, 1e12).to_u64()
+    let start: f64 = a.start_seconds.to_f64()
+    let ratios: Vec<f64> = [1.0]
+    if !a.no_fix_framerate {
+        for r in MIXED_UP { ratios.push(r) }
+        for r in MIXED_UP { ratios.push(1.0 / r) }
+    }
+    let last: Option<f64> = .None
+    if !a.skip_infer_framerate_ratio && reference.extent is .Some(theirs) {
+        let signal: Vec<f64> = signal_of(subs, subs.spans, start, 1.0)?
+        if bloodsubsync.speech.extent(signal) is .Some(ours) && ours > 0 && theirs > 0 {
+            let ratio: f64 = theirs.to_f64() / ours.to_f64()
+            std.Log.info("inferred frameratio ratio: ${bloodsubsync.text.fixed(ratio, 3)}")
+            last = .Some(ratio)
+        }
+    }
+    std.Log.info("computing alignments...")
+    let out: Vec<Candidate> = try_ratios(subs, ratios, start, reach, mut reference)?
+    if a.gss && !a.no_fix_framerate {
+        let search: bloodsubsync.align.Golden = bloodsubsync.align.Golden.new(bloodsubsync.align.MIN_FRAMERATE_RATIO, bloodsubsync.align.MAX_FRAMERATE_RATIO, 1e-4)
+        loop {
+            let ratio: f64 = search.probe() ?? { break }
+            let found: Vec<Candidate> = try_ratios(subs, [ratio], start, reach, mut reference)?
+            let score: f64 = found[0].score
+            std.Log.info("got score ${bloodsubsync.text.fixed(score, 0)} (offset ${found[0].offset}) for ratio ${bloodsubsync.text.fixed(ratio, 3)}")
+            if search.is_last() { out.append_move(move found) }
+            search.tell(-score)
+        }
+    }
+    if last is .Some(ratio) { out.append_move(try_ratios(subs, [ratio], start, reach, mut reference)?) }
+    out
+}
+
+priv fn signal_of(subs: bloodsubsync.subtitles.Subtitles, spans: [bloodsubsync.time.Span], start: f64, ratio: f64) -> Vec<f64> fails { Error } {
+    bloodsubsync.speech.from_spans(spans, subs.spoken, start, ratio) catch { e => fail Error { why: "$e" } }
+}
+
+priv fn try_ratios(subs: bloodsubsync.subtitles.Subtitles, ratios: [f64], start: f64, reach: u64, mut reference: bloodsubsync.reference.Reference) -> Vec<Candidate> fails { Error } {
+    let out: Vec<Candidate> = []
+    let signals: Vec<Vec<f64>> = []
+    for ratio in ratios {
+        let spans: Vec<bloodsubsync.time.Span> = bloodsubsync.subtitles.scaled(subs.spans, ratio)
+        signals.push(signal_of(subs, spans, start, ratio)?)
+        out.push(Candidate { ratio, spans, offset: 0, score: 0.0 })
+    }
+    let found: Vec<bloodsubsync.align.Match> = reference.speech.matches(signals, reach) catch { e => fail Error { why: "$e" } }
+    for i in 0..out.len() {
+        out[i].offset = found[i].offset
+        out[i].score = found[i].score
+    }
+    out
+}
+
+/// Why an alignment should not be trusted; nothing if it can be.
+pub fn distrust(a: bloodsubsync.cli.Args, score: f64, offset: f64, ratio: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    let deviation: f64 = std.f64.abs(ratio - 1.0)
+    if score < a.min_score { out.push("score ${bloodsubsync.text.fixed(score, 1)} < ${bloodsubsync.text.fixed(a.min_score, 1)}") }
+    if std.f64.abs(offset) > a.quality_max_offset_seconds { out.push("|offset| ${bloodsubsync.text.fixed(std.f64.abs(offset), 1)}s > ${bloodsubsync.text.fixed(a.quality_max_offset_seconds, 1)}s") }
+    if deviation > a.max_framerate_deviation { out.push("framerate deviation ${bloodsubsync.text.fixed(deviation, 3)} > ${bloodsubsync.text.fixed(a.max_framerate_deviation, 3)}") }
+    out
+}
+
+/// The candidate that fits best when the offset may change along the way, and the offset of each cue in
+/// samples.
+priv fn split(a: bloodsubsync.cli.Args, penalty: f64, subs: bloodsubsync.subtitles.Subtitles, candidates: [Candidate], reference: [f64]) -> (u64, Vec<f64>) needs { std.Log } {
+    let o: bloodsubsync.split.Options = bloodsubsync.split.Options {
+        penalty: penalty * 100.0,
+        length_penalty: a.split_length_penalty,
+        max_offset: std.f64.min(std.f64.abs(a.max_offset_seconds) * 100.0, 1e7).to_u64(),
+        subsample: std.num.max(a.split_subsample, 1).to_u64(),
+    }
+    let best: u64 = 0
+    let highest: f64 = -std.f64.INFINITY
+    let samples: Vec<f64> = []
+    for i in 0..candidates.len() {
+        let found: bloodsubsync.split.Offsets = bloodsubsync.split.offsets(reference, candidates[i].spans, subs.spoken, a.start_seconds.to_f64(), o)
+        if i == 0 || found.score > highest {
+            best = i
+            highest = found.score
+            samples = found.samples
+        }
+    }
+    let parts: Vec<bloodsubsync.split.Segment> = bloodsubsync.split.segments(samples)
+    if parts.len() > 0 { std.Log.info("split alignment: ${parts.len()} segment(s), ${parts.len() - 1} split(s)") }
+    for p in parts { std.Log.info("  ${p.cues} cue(s) offset ${bloodsubsync.text.fixed(p.offset / 100.0, 3)}s") }
+    (best, samples)
+}

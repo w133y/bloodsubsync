@@ -1,0 +1,151 @@
+/// Text rules bloodsubsync inherits from Python: what counts as white space and how numbers are read
+/// and printed.
+namespace bloodsubsync.text
+
+/// Bytes taken by the white space character at `at`, 0 when there is none.
+pub fn space_width(s: [u8], at: u64) -> u64 {
+    if at >= s.len() { return 0 }
+    let b: u8 = s[at]
+    if b < 0x80 {
+        return if b == 0x20 || (b >= 0x09 && b <= 0x0D) || (b >= 0x1C && b <= 0x1F) { 1 } else { 0 }
+    }
+    if b == 0xC2 {
+        return if at + 1 < s.len() && (s[at + 1] == 0x85 || s[at + 1] == 0xA0) { 2 } else { 0 }
+    }
+    if at + 2 >= s.len() { return 0 }
+    let c: u8 = s[at + 1]
+    let d: u8 = s[at + 2]
+    let wide: bool = (b == 0xE1 && c == 0x9A && d == 0x80)
+        || (b == 0xE2 && c == 0x80 && ((d >= 0x80 && d <= 0x8A) || d == 0xA8 || d == 0xA9 || d == 0xAF))
+        || (b == 0xE2 && c == 0x81 && d == 0x9F)
+        || (b == 0xE3 && c == 0x80 && d == 0x80)
+    if wide { 3 } else { 0 }
+}
+
+/// First position from `at` on that is not white space.
+pub fn skip_space(s: [u8], at: u64) -> u64 {
+    let i: u64 = at
+    while true {
+        let w: u64 = space_width(s, i)
+        if w == 0 { return i }
+        i += w
+    }
+    i
+}
+
+/// End of `s` once trailing white space is dropped, never before `from`.
+priv fn trimmed_end(s: [u8], from: u64) -> u64 {
+    let end: u64 = s.len()
+    while end > from {
+        let w: u64 = 0
+        for k in 1u64..4 {
+            if end >= from + k && space_width(s[0..end], end - k) == k { w = k }
+        }
+        if w == 0 { return end }
+        end -= w
+    }
+    end
+}
+
+/// `s.strip()`
+pub fn strip(s: str) -> view str {
+    let from: u64 = skip_space(s, 0)
+    s[from..trimmed_end(s, from)]
+}
+
+pub fn is_blank(s: str) -> bool { skip_space(s, 0) == s.len() }
+
+@inline
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// First position from `at` on that is not an ASCII digit.
+pub fn skip_digits(s: [u8], at: u64) -> u64 {
+    let i: u64 = at
+    while i < s.len() && is_digit(s[i]) { i += 1 }
+    i
+}
+
+/// The number spelled by the digits `s[from..to]`, held at 999999999: no field of a timestamp is
+/// meaningful beyond that, and it keeps the arithmetic on them in range.
+pub fn digits_value(s: [u8], from: u64, to: u64) -> i64 {
+    let v: i64 = 0
+    for i in from..to {
+        v = std.num.min(v * 10 + (s[i] - '0').to_i64(), 999_999_999)
+    }
+    v
+}
+
+/// `s` with every `old` replaced by `new`, always as text of its own.
+pub fn replaced(s: str, old: str, new: str) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    let from: u64 = 0
+    while from < s.len() {
+        let at: u64 = s.find_from(old, from) ?? s.len()
+        out.push(s[from..at])
+        if at == s.len() { break }
+        out.push(new)
+        from = at + old.len()
+    }
+    out
+}
+
+/// `int(s)`, `.None` where Python raises ValueError.
+pub fn parse_int(s: str) -> Option<i64> {
+    let t: view str = strip(s)
+    if t.len() == 0 || t.contains("__") || t.ends_with("_") || t.starts_with("_") { return .None }
+    let plain: str = replaced(t, "_", "")
+    try std.num.parse_i64(plain)
+}
+
+/// `float(s)`, `.None` where Python raises ValueError.
+pub fn parse_float(s: str) -> Option<f64> {
+    let t: view str = strip(s)
+    try std.num.parse_f64(t)
+}
+
+/// `repr(x)`: the shortest digits that read back as `x`.
+pub fn float_repr(x: f64) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    let size: f64 = std.f64.abs(x)
+    let s: str = ""
+    s.push_f64_shortest(x)
+    if size == 0.0 || (size >= 1e-4 && size < 1e16) || std.f64.is_infinite(x) { return s }
+    // Python writes the sign and at least two digits of an exponent
+    let at: u64 = s.find("e") ?? s.len()
+    if at == s.len() { return s }
+    let digits: view str = s[0..at]
+    let power: view str = s[at + 1..s.len()]
+    let below: bool = power.starts_with("-")
+    let n: view str = if below { power[1..power.len()] } else { power }
+    let sign: str = if below { "-" } else { "+" }
+    let pad: str = if n.len() < 2 { "0" } else { "" }
+    "${digits}e$sign$pad$n"
+}
+
+/// `"%.{places}f" % x`
+pub fn fixed(x: f64, places: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, places) }
+
+/// `repr(s)` for the short extracts quoted in log messages.
+pub fn quoted(s: str) -> str {
+    let quote: str = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out: str = quote.clone()
+    for c in s.chars() {
+        if c == 0x5C { out.push("\\\\") }
+        else if c == 0x0A { out.push("\\n") }
+        else if c == 0x0D { out.push("\\r") }
+        else if c == 0x09 { out.push("\\t") }
+        else if c == 0x27 && quote == "'" { out.push("\\'") }
+        else if c < 0x20 || c == 0x7F { out.push("\\x"); push_hex2(mut out, c) }
+        else { out.push_scalar(c) }
+    }
+    out.push(quote)
+    out
+}
+
+priv fn push_hex2(mut out: str, c: u32) {
+    let digits: str = "0123456789abcdef"
+    for shift in [4u32, 0u32] {
+        let d: u64 = ((c >> shift) & 0xF).to_u64()
+        out.push(digits[d..d + 1])
+    }
+}

@@ -1,0 +1,115 @@
+/// Whole runs with subtitles as the reference, which need no ffmpeg.
+namespace bloodsubsync.run
+
+/// An srt file of 120 cues in a rhythm that does not repeat. A cue meant for `t` milliseconds is shown at
+/// `clock(t)`.
+priv fn film(clock: |i64| -> i64) -> str {
+    let out: str = ""
+    for i in 0..120 {
+        let start: i64 = (30_000 + i * 4000 + (i * i * 7 % 23) * 100).to_i64()
+        out.push("${i + 1}\n")
+        bloodsubsync.time.push_stamp(mut out, clock(start).to_u64(), ",")
+        out.push(" --> ")
+        bloodsubsync.time.push_stamp(mut out, clock(start + 1500).to_u64(), ",")
+        out.push("\nРядок ${i + 1}\n\n")
+    }
+    out
+}
+
+priv fn truth() -> str { film({ t => t }) }
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data: [u8] = text
+    std.sys.Fs.write(path, data.to_vec())?
+}
+
+/// Runs the program and returns its exit code.
+priv fn run(line: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } fails { bloodsubsync.cli.Error } {
+    let words: Vec<str> = []
+    for w in line.split(" ") { words.push(w.clone()) }
+    if bloodsubsync.cli.parse(words)? is .Run { args } { return all(args.clone()) }
+    fail .Unknown { flags: line.clone() }
+}
+
+/// The furthest any cue of `path` starts from where it belongs, in milliseconds.
+priv fn error_of(path: str) -> i64 needs { std.sys.Fs, std.Log } fails { std.sys.IoError, std.Malformed, bloodsubsync.srt.Unparseable } {
+    let ours: bloodsubsync.srt.Parsed = bloodsubsync.srt.parse(std.sys.Fs.read_text(path)?, true)?
+    let right: bloodsubsync.srt.Parsed = bloodsubsync.srt.parse(truth(), true)?
+    let worst: i64 = 0
+    for i in 0..right.spans.len() { worst = std.num.max(worst, std.i64.abs(ours.spans[i].start - right.spans[i].start) / 1000) }
+    worst
+}
+
+test "early and late subtitles are put where they belong" provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test } {
+    put("/ref.srt", truth())?
+    put("/early.srt", film({ t => t - 7500 }))?
+    put("/late.srt", film({ t => t + 12_340 }))?
+    assert run("/ref.srt -i /early.srt -o /out.srt")? == 0
+    assert std.sys.Fs.read_text("/out.srt")? == truth()
+    assert run("/ref.srt -i /late.srt --overwrite-input")? == 0
+    assert std.sys.Fs.read_text("/late.srt")? == truth()
+}
+
+test "subtitles for another framerate are stretched" provide { std.Log.Null, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test } {
+    put("/ref.srt", truth())?
+    put("/pal.srt", film({ t => t * 24 / 25 + 3000 }))?
+    assert run("/ref.srt -i /pal.srt -o /out.srt")? == 0
+    assert error_of("/out.srt")? < 60
+    assert run("/ref.srt -i /pal.srt -o /gss.srt --gss")? == 0
+    assert error_of("/gss.srt")? < 100
+}
+
+test "a commercial break is cut out with a split penalty" provide { std.Log.Null, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test } {
+    put("/ref.srt", truth())?
+    put("/cut.srt", film({ t => if t < 250_000 { t - 2000 } else { t + 20_000 } }))?
+    assert run("/ref.srt -i /cut.srt -o /out.srt --split-penalty")? == 0
+    assert error_of("/out.srt")? <= 10
+}
+
+test "a fixed offset needs no reference" provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test } {
+    put("/early.srt", film({ t => t - 7500 }))?
+    assert run("/early.srt --apply-offset-seconds 7.5 -o /out.srt")? == 0
+    assert std.sys.Fs.read_text("/out.srt")? == truth()
+}
+
+test "standard streams stand in for files" provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test } {
+    put("/ref.srt", truth())?
+    std.sys.Stdio.Capture.feed_text(film({ t => t - 7500 }))
+    assert run("/ref.srt")? == 0
+    assert std.sys.Stdio.Capture.stdout_text()? == truth()
+}
+
+test "saved speech is a reference as good as the file it came from" provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test } {
+    put("/ref.srt", truth())?
+    put("/early.srt", film({ t => t - 7500 }))?
+    assert run("/ref.srt --serialize-speech -i /early.srt -o /a.srt")? == 0
+    assert run("/ref.npz -i /early.srt -o /b.srt")? == 0
+    assert std.sys.Fs.read_text("/b.srt")? == truth()
+}
+
+test "output keeps the encoding when asked to" provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test } {
+    put("/ref.srt", truth())?
+    let cyrillic: bloodsubsync.charset.Charset = bloodsubsync.charset.find("cp1251")?
+    std.sys.Fs.write("/early.srt", bloodsubsync.charset.encode(film({ t => t - 7500 }), cyrillic)?)?
+    assert run("/ref.srt -i /early.srt -o /same.srt --output-encoding same")? == 0
+    assert std.sys.Fs.read("/same.srt")? == bloodsubsync.charset.encode(truth(), cyrillic)?
+    assert run("/ref.srt -i /early.srt -o /utf8.srt")? == 0
+    assert std.sys.Fs.read_text("/utf8.srt")? == truth()
+}
+
+test "failures end with exit code 1 and say why" provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Process.Test } {
+    put("/ref.srt", truth())?
+    put("/empty.srt", "")?
+    for (line, why) in [
+        ("/ref.srt -i /missing.srt", "unable to read input subtitles /missing.srt"),
+        ("/ref.srt -i /empty.srt -o /out.srt", "no subtitles found"),
+        ("/empty.srt -i /ref.srt -o /out.srt", "no"),
+        ("/ref.srt -i /ref.srt /empty.srt", "cannot specify multiple input srt files without overwriting"),
+        ("/ref.srt -i /empty.srt --vad silero", "it needs PyTorch"),
+        ("/ref.srt -i /empty.srt --encoding klingon", "klingon"),
+    ] {
+        assert run(line)? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains(why)
+        assert !(std.sys.Fs.exists("/out.srt")?)
+    }
+}

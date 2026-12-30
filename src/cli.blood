@@ -1,0 +1,355 @@
+/// The command line: what may be asked for, and what was.
+namespace bloodsubsync.cli
+
+pub const VERSION: str = "0.1.0"
+
+/// Everything a run can be told. The defaults are those of ffsubsync.
+pub struct Args {
+    pub reference: Option<str> = .None
+    /// `.None` without `-i`, empty when `-i` stands alone.
+    pub inputs: Option<Vec<str>> = .None
+    pub output: Option<str> = .None
+    pub merge_with_reference: bool = false
+    pub make_test_case: bool = false
+    pub reference_stream: Option<str> = .None
+    /// A stream, or `auto` for the first one.
+    pub pgs_ref_stream: Option<str> = .None
+    pub overwrite_input: bool = false
+    pub encoding: str = "infer"
+    pub max_subtitle_seconds: f64 = 10.0
+    pub start_seconds: i64 = 0
+    pub max_offset_seconds: f64 = 60.0
+    pub split_penalty: Option<f64> = .None
+    pub split_length_penalty: f64 = 0.25
+    pub split_subsample: i64 = 1
+    pub max_duration_seconds: Option<f64> = .None
+    pub extract_audio_first: bool = false
+    pub multi_segment_sync: bool = false
+    pub segment_count: i64 = 8
+    pub skip_intro_outro: bool = false
+    pub parallel_workers: i64 = 4
+    pub apply_offset_seconds: f64 = 0.0
+    pub skip_sync_on_low_quality: bool = false
+    pub min_score: f64 = 0.0
+    pub quality_max_offset_seconds: f64 = 30.0
+    pub max_framerate_deviation: f64 = 0.1
+    pub frame_rate: i64 = 48000
+    pub skip_infer_framerate_ratio: bool = false
+    pub non_speech_label: f64 = 0.0
+    pub output_encoding: str = "utf-8"
+    pub reference_encoding: Option<str> = .None
+    pub vad: Option<str> = .None
+    pub whisper_weights: Option<str> = .None
+    pub language: Option<str> = .None
+    pub whisper_args: Option<str> = .None
+    pub no_fix_framerate: bool = false
+    pub serialize_speech: bool = false
+    pub extract_subs_from_stream: Option<str> = .None
+    pub suppress_output_if_offset_less_than: Option<f64> = .None
+    pub ffmpeg_path: Option<str> = .None
+    pub log_dir_path: Option<str> = .None
+    pub gss: bool = false
+    pub strict: bool = false
+    pub vlc_mode: bool = false
+    pub skip_sync: bool = false
+}
+
+pub enum Request {
+    Run { args: Args },
+    Help,
+    Version,
+}
+
+pub enum Error {
+    Unknown { flags: str },
+    Ambiguous { flag: str, choices: str },
+    MissingValue { flag: str },
+    UnexpectedValue { flag: str, value: str },
+    BadInteger { flag: str, value: str },
+    BadNumber { flag: str, value: str },
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .Unknown { flags } => out.push("unrecognized arguments: $flags"),
+            .Ambiguous { flag, choices } => out.push("ambiguous option: $flag could match $choices"),
+            .MissingValue { flag } => out.push("argument $flag: expected one argument"),
+            .UnexpectedValue { flag, value } => out.push("argument $flag: ignored explicit argument ${bloodsubsync.text.quoted(value)}"),
+            .BadInteger { flag, value } => out.push("argument $flag: invalid int value: ${bloodsubsync.text.quoted(value)}"),
+            .BadNumber { flag, value } => out.push("argument $flag: invalid float value: ${bloodsubsync.text.quoted(value)}"),
+        }
+    }
+}
+
+/// What follows a flag.
+@derive(Copy, Eq, Show)
+priv enum Takes {
+    Nothing,
+    One,
+    /// A value, or the default the help tells about.
+    Maybe,
+    Many,
+}
+
+priv struct Flag {
+    /// Every spelling; the first is the one `set` knows, the last long one goes into messages.
+    names: str
+    takes: Takes
+    value: str
+    /// Not listed when empty.
+    help: str
+}
+
+priv const FLAGS: [Flag; 46] = [
+    Flag { names: "--help -h", takes: .Nothing, value: "", help: "Show this help message and exit." },
+    Flag { names: "--srtin -i", takes: .Many, value: "FILE", help: "Input subtitles (default: standard input). If omitted, and nothing is piped in, subtitles that share the reference's name in its directory are detected (movie.srt, movie.en.srt for movie.mkv), and each is synced to a <name>.synced.srt next to it; pass --overwrite-input to overwrite them in place." },
+    Flag { names: "--srtout -o", takes: .One, value: "FILE", help: "Output subtitles (default: standard output)." },
+    Flag { names: "--merge-with-reference --merge", takes: .Nothing, value: "", help: "Merge reference subtitles with synced output subtitles." },
+    Flag { names: "--make-test-case --create-test-case", takes: .Nothing, value: "", help: "Pack the input and output subtitles, the speech of the reference as a numpy array and the log into an archive." },
+    Flag { names: "--reference-stream --refstream --reference-track --reftrack", takes: .One, value: "STREAM", help: "Which stream of the video to use as reference, in the notation of ffmpeg: 0:s:0 is the first subtitle track, 0:a:3 the fourth audio track. The leading 0: may be left out." },
+    Flag { names: "--pgs-ref-stream --pgsstream", takes: .Maybe, value: "STREAM", help: "Use an image-based (PGS) subtitle track of the reference instead of its audio. Without a value the first one is found." },
+    Flag { names: "--version -v", takes: .Nothing, value: "", help: "Show the version and exit." },
+    Flag { names: "--overwrite-input", takes: .Nothing, value: "", help: "Overwrite the input subtitles instead of writing a new file." },
+    Flag { names: "--encoding", takes: .One, value: "NAME", help: "Encoding of the input subtitles (default: infer)." },
+    Flag { names: "--max-subtitle-seconds", takes: .One, value: "SECONDS", help: "Longest time a subtitle may stay on screen (default: 10)." },
+    Flag { names: "--start-seconds", takes: .One, value: "SECONDS", help: "Where to start in the reference and the subtitles (default: 0)." },
+    Flag { names: "--max-offset-seconds", takes: .One, value: "SECONDS", help: "The largest offset to consider (default: 60)." },
+    Flag { names: "--split-penalty", takes: .Maybe, value: "SECONDS", help: "Let the offset change along the timeline, for commercial breaks and other cuts. The value is what every change has to earn in seconds of overlap: lower values split more eagerly, 4 to 20 are typical (default without a value: 5)." },
+    Flag { names: "--split-length-penalty", takes: .One, value: "WEIGHT", help: "With --split-penalty: how much speech just outside of a cue counts against its place. 0 looks at the overlap only (default: 0.25)." },
+    Flag { names: "--split-subsample", takes: .One, value: "N", help: "With --split-penalty: refine offsets to 1/N of the 10 ms step (default: 1)." },
+    Flag { names: "--max-duration-seconds", takes: .One, value: "SECONDS", help: "Listen only to this much of the reference, from --start-seconds on." },
+    Flag { names: "--extract-audio-first", takes: .Nothing, value: "", help: "Copy the sound of a remote reference to a temporary file before looking for speech." },
+    Flag { names: "--multi-segment-sync", takes: .Nothing, value: "", help: "Listen to a few short segments spread over the reference instead of all of it. Faster for long or remote files." },
+    Flag { names: "--segment-count", takes: .One, value: "N", help: "Segments for --multi-segment-sync (default: 8)." },
+    Flag { names: "--skip-intro-outro", takes: .Nothing, value: "", help: "With --multi-segment-sync: leave out the first 30 and the last 60 seconds." },
+    Flag { names: "--parallel-workers", takes: .One, value: "N", help: "Segments to fetch at the same time (default: 4)." },
+    Flag { names: "--apply-offset-seconds", takes: .One, value: "SECONDS", help: "Move all subtitles by this much, on top of any sync (default: 0)." },
+    Flag { names: "--skip-sync-on-low-quality", takes: .Nothing, value: "", help: "Leave the subtitles as they are when the alignment looks wrong by the three limits below." },
+    Flag { names: "--min-score", takes: .One, value: "SCORE", help: "The lowest score to trust. Only the sign of a score has a meaning of its own (default: 0)." },
+    Flag { names: "--quality-max-offset-seconds", takes: .One, value: "SECONDS", help: "The largest offset to trust (default: 30)." },
+    Flag { names: "--max-framerate-deviation", takes: .One, value: "RATIO", help: "The largest framerate correction to trust (default: 0.1)." },
+    Flag { names: "--frame-rate", takes: .One, value: "HZ", help: "Samples of sound in a second. webrtc knows 8000, 16000, 32000 and 48000 (default: 48000)." },
+    Flag { names: "--skip-infer-framerate-ratio", takes: .Nothing, value: "", help: "Do not try the framerate ratio that the lengths of the two subtitle files suggest." },
+    Flag { names: "--non-speech-label", takes: .One, value: "LEVEL", help: "The value of sound without speech, between 0 and 1 (default: 0)." },
+    Flag { names: "--output-encoding", takes: .One, value: "NAME", help: "Encoding of the output, or 'same' for that of the input (default: utf-8)." },
+    Flag { names: "--reference-encoding", takes: .One, value: "NAME", help: "Encoding of reference subtitles (default: infer)." },
+    Flag { names: "--vad", takes: .One, value: "NAME", help: "How to find speech in a video: subs_then_webrtc (default), webrtc, subs_then_auditok or auditok. subs_then_ looks for embedded subtitles first. With --whisper-weights: the path of a voice detection model for whisper." },
+    Flag { names: "--whisper-weights --whisper-model --ffmpeg-transcription-model-weights", takes: .One, value: "FILE", help: "Transcribe the reference with this whisper.cpp model and sync to the transcript. Needs ffmpeg 8 with --enable-whisper." },
+    Flag { names: "--language", takes: .One, value: "CODE", help: "Language for whisper, or 'auto' (default: en for *.en models, else auto)." },
+    Flag { names: "--whisper-args", takes: .One, value: "OPTIONS", help: "More options for ffmpeg's whisper filter, as key=value:key=value." },
+    Flag { names: "--no-fix-framerate", takes: .Nothing, value: "", help: "Do not try to correct a framerate mismatch." },
+    Flag { names: "--serialize-speech", takes: .Nothing, value: "", help: "Save the speech of the reference next to it as a numpy array (.npz), which can be a reference itself." },
+    Flag { names: "--extract-subs-from-stream --extract-subtitles-from-stream", takes: .One, value: "STREAM", help: "Do not sync; write this subtitle stream of the reference to the output." },
+    Flag { names: "--suppress-output-if-offset-less-than", takes: .One, value: "SECONDS", help: "Write nothing when the offset is below this." },
+    Flag { names: "--ffmpeg-path --ffmpegpath", takes: .One, value: "PATH", help: "Where ffmpeg and ffprobe are (default: the PATH)." },
+    Flag { names: "--log-dir-path", takes: .One, value: "DIR", help: "Also write the log to bloodsubsync.log in this directory." },
+    Flag { names: "--gss", takes: .Nothing, value: "", help: "Search for the best framerate ratio instead of trying only the usual ones." },
+    Flag { names: "--strict", takes: .Nothing, value: "", help: "Refuse srt files with formatting issues." },
+    Flag { names: "--vlc-mode", takes: .Nothing, value: "", help: "" },
+    Flag { names: "--skip-sync", takes: .Nothing, value: "", help: "" },
+]
+
+/// Reads the words after the program's name.
+pub fn parse(words: [str]) -> Request fails { Error } {
+    let args: Args = Args {}
+    let stray: Vec<str> = []
+    let i: u64 = 0
+    let only_files: bool = false
+    while i < words.len() {
+        let word: str = words[i].clone()
+        i += 1
+        if !only_files && word == "--" {
+            only_files = true
+            continue
+        }
+        if only_files || !is_flag(word) {
+            if args.reference is .None { args.reference = .Some(word) } else { stray.push(word) }
+            continue
+        }
+        // --flag=value, or -oFILE
+        let glued: Option<str> = .None
+        let name: str = word.clone()
+        if word.starts_with("--") {
+            let pair: Option<std.text.Pair> = try word.split_once("=")
+            if pair is .Some(p) {
+                name = p.before.clone()
+                glued = .Some(p.after.clone())
+            }
+        } else if word.len() > 2 {
+            name = word[0..2].clone()
+            glued = .Some(word[2..word.len()].clone())
+        }
+        let at: u64 = lookup(name)? ?? {
+            stray.push(word)
+            continue
+        }
+        let flag: str = first_name(FLAGS[at])
+        if FLAGS[at].takes == .Nothing {
+            if glued is .Some(value) { fail .UnexpectedValue { flag, value: value.clone() } }
+            if flag == "--help" { return .Help }
+            if flag == "--version" { return .Version }
+            args.enable(flag)
+            continue
+        }
+        let values: Vec<str> = []
+        if glued is .Some(value) {
+            values.push(value.clone())
+        } else {
+            while i < words.len() && !is_flag(words[i]) && (FLAGS[at].takes == .Many || values.len() == 0) {
+                values.push(words[i].clone())
+                i += 1
+            }
+        }
+        if FLAGS[at].takes == .Many {
+            args.inputs = .Some(values)
+        } else if values.len() > 0 {
+            args.set(flag, values[0])?
+        } else if FLAGS[at].takes == .Maybe {
+            args.set(flag, if flag == "--split-penalty" { "5" } else { "auto" })?
+        } else {
+            fail .MissingValue { flag }
+        }
+    }
+    if stray.len() > 0 { fail .Unknown { flags: std.text.join(stray, " ") } }
+    .Run { args }
+}
+
+/// A lone dash and negative numbers are values.
+priv fn is_flag(word: str) -> bool {
+    word.len() > 1 && word.starts_with("-") && bloodsubsync.text.parse_float(word) is .None && !word.contains(" ")
+}
+
+priv fn first_name(f: Flag) -> str { f.names.split(" ")[0].clone() }
+
+/// The flag of a name, or of the beginning of just one.
+priv fn lookup(name: str) -> Option<u64> fails { Error } {
+    let near: Vec<u64> = []
+    let choices: str = ""
+    for i in 0..FLAGS.len() {
+        for known in FLAGS[i].names.split(" ") {
+            if known == name { return .Some(i) }
+            if name.len() > 2 && known.starts_with(name) {
+                if !near.contains(i) { near.push(i) }
+                if choices.len() > 0 { choices.push(", ") }
+                choices.push(known)
+            }
+        }
+    }
+    if near.len() > 1 { fail .Ambiguous { flag: name.clone(), choices } }
+    if near.len() == 1 { .Some(near[0]) } else { .None }
+}
+
+priv fn Args.enable(mut a: Args, flag: str) {
+    match flag {
+        "--merge-with-reference" => a.merge_with_reference = true,
+        "--make-test-case" => a.make_test_case = true,
+        "--overwrite-input" => a.overwrite_input = true,
+        "--extract-audio-first" => a.extract_audio_first = true,
+        "--multi-segment-sync" => a.multi_segment_sync = true,
+        "--skip-intro-outro" => a.skip_intro_outro = true,
+        "--skip-sync-on-low-quality" => a.skip_sync_on_low_quality = true,
+        "--skip-infer-framerate-ratio" => a.skip_infer_framerate_ratio = true,
+        "--no-fix-framerate" => a.no_fix_framerate = true,
+        "--serialize-speech" => a.serialize_speech = true,
+        "--gss" => a.gss = true,
+        "--strict" => a.strict = true,
+        "--vlc-mode" => a.vlc_mode = true,
+        _ => a.skip_sync = true,
+    }
+}
+
+priv fn Args.set(mut a: Args, flag: str, value: str) fails { Error } {
+    match flag {
+        "--srtout" => a.output = .Some(value.clone()),
+        "--reference-stream" => a.reference_stream = .Some(value.clone()),
+        "--pgs-ref-stream" => a.pgs_ref_stream = .Some(value.clone()),
+        "--encoding" => a.encoding = value.clone(),
+        "--output-encoding" => a.output_encoding = value.clone(),
+        "--reference-encoding" => a.reference_encoding = .Some(value.clone()),
+        "--vad" => a.vad = .Some(value.clone()),
+        "--whisper-weights" => a.whisper_weights = .Some(value.clone()),
+        "--language" => a.language = .Some(value.clone()),
+        "--whisper-args" => a.whisper_args = .Some(value.clone()),
+        "--extract-subs-from-stream" => a.extract_subs_from_stream = .Some(value.clone()),
+        "--ffmpeg-path" => a.ffmpeg_path = .Some(value.clone()),
+        "--log-dir-path" => a.log_dir_path = .Some(value.clone()),
+        "--start-seconds" => a.start_seconds = integer(flag, value)?,
+        "--split-subsample" => a.split_subsample = integer(flag, value)?,
+        "--segment-count" => a.segment_count = integer(flag, value)?,
+        "--parallel-workers" => a.parallel_workers = integer(flag, value)?,
+        "--frame-rate" => a.frame_rate = integer(flag, value)?,
+        "--max-subtitle-seconds" => a.max_subtitle_seconds = number(flag, value)?,
+        "--max-offset-seconds" => a.max_offset_seconds = number(flag, value)?,
+        "--split-penalty" => a.split_penalty = .Some(number(flag, value)?),
+        "--split-length-penalty" => a.split_length_penalty = number(flag, value)?,
+        "--max-duration-seconds" => a.max_duration_seconds = .Some(number(flag, value)?),
+        "--apply-offset-seconds" => a.apply_offset_seconds = number(flag, value)?,
+        "--min-score" => a.min_score = number(flag, value)?,
+        "--quality-max-offset-seconds" => a.quality_max_offset_seconds = number(flag, value)?,
+        "--max-framerate-deviation" => a.max_framerate_deviation = number(flag, value)?,
+        "--non-speech-label" => a.non_speech_label = number(flag, value)?,
+        _ => a.suppress_output_if_offset_less_than = .Some(number(flag, value)?),
+    }
+}
+
+priv fn integer(flag: str, value: str) -> i64 fails { Error } {
+    bloodsubsync.text.parse_int(value) ?? { fail .BadInteger { flag: flag.clone(), value: value.clone() } }
+}
+
+priv fn number(flag: str, value: str) -> f64 fails { Error } {
+    if bloodsubsync.text.parse_float(value) is .Some(x) && !std.f64.is_nan(x) { return x }
+    fail .BadNumber { flag: flag.clone(), value: value.clone() }
+}
+
+pub const USAGE: str = "usage: bloodsubsync [reference] [-i FILE ...] [-o FILE] [options]"
+
+/// Columns the help is wrapped to, and where the explanations start.
+priv const WIDTH: u64 = 80
+priv const INDENT: u64 = 24
+
+pub fn help() -> str {
+    let out: str = USAGE.clone()
+    out.push("\n\nSynchronize subtitles with video.\n\n")
+    entry(mut out, "reference", "What to synchronize to: a video or audio file or a URL ffmpeg can open, subtitles that are in sync, or an array of speech saved with --serialize-speech.")
+    out.push("\noptions:\n")
+    for f in FLAGS {
+        if f.help.len() == 0 { continue }
+        let short: str = ""
+        let long: str = ""
+        for name in f.names.split(" ") {
+            if name.starts_with("--") { long.push(", $name") } else { short.push(", $name") }
+        }
+        short.push(long)
+        let left: str = short[2..short.len()].clone()
+        if f.takes == .Maybe { left.push(" [${f.value}]") } else if f.takes == .Many { left.push(" [${f.value} ...]") } else if f.takes == .One { left.push(" ${f.value}") }
+        entry(mut out, left, f.help)
+    }
+    out
+}
+
+/// One option: its names on the left, the explanation wrapped on the right.
+priv fn entry(mut out: str, left: str, text: str) {
+    out.push("  $left")
+    let column: u64 = 2 + left.len()
+    if column + 2 > INDENT {
+        out.push("\n")
+        column = 0
+    }
+    out.push(" ".repeat(INDENT - column))
+    column = INDENT
+    for word in text.split(" ") {
+        if column > INDENT {
+            if column + 1 + word.len() > WIDTH {
+                out.push("\n${" ".repeat(INDENT)}")
+                column = INDENT
+            } else {
+                out.push(" ")
+                column += 1
+            }
+        }
+        out.push(word)
+        column += word.len()
+    }
+    out.push("\n")
+}

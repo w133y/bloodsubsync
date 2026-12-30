@@ -1,0 +1,252 @@
+/// One run of the program: checks what was asked for, listens to the reference and synchronizes.
+namespace bloodsubsync.run
+
+pub struct Error {
+    pub why: str
+    /// Whether a look at the usage would help.
+    pub usage: bool = false
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) { out.push(e.why) }
+}
+
+priv fn misuse(why: str) -> Error { Error { why: why.clone(), usage: true } }
+
+/// Does everything `a` asks for and returns the exit code: 0, or 1 when something went wrong.
+pub fn all(move a: bloodsubsync.cli.Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let beside: Option<bool> = provide { bloodsubsync.journal.Journal("", a.vlc_mode) } {
+        try {
+            let answer: bool = prepare(mut a)?
+            .Some(answer)
+        } catch {
+            e => {
+                std.Log.error("$e")
+                if e.usage { std.sys.Stdio.eprintln(bloodsubsync.cli.USAGE) }
+                .None
+            },
+        }
+    }
+    let beside: bool = beside ?? { return 1 }
+    let kept: Option<str> = log_file(a)
+    if kept is .None && a.make_test_case {
+        // The archive needs a log even if nobody else does.
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodsubsync") ?? {
+            std.sys.Stdio.eprintln("ERROR: cannot create a temporary directory")
+            return 1
+        }
+        let code: u8 = logged(a, beside, std.path.join(dir.path(), LOG_NAME))
+        std.r#test.TempDir.close(move dir) ?? ()
+        return code
+    }
+    logged(a, beside, kept ?? "")
+}
+
+priv const LOG_NAME: str = "bloodsubsync.log"
+
+/// The log the user asked for.
+priv fn log_file(a: bloodsubsync.cli.Args) -> Option<str> needs { std.sys.Fs } {
+    let dir: str = a.log_dir_path.clone()?
+    let stat: std.sys.Stat = std.sys.Fs.stat(dir) ?? { return .None }
+    if stat.kind is .Dir { .Some(std.path.join(dir, LOG_NAME)) } else { .None }
+}
+
+priv fn logged(a: bloodsubsync.cli.Args, beside: bool, log: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if log.len() > 0 { bloodsubsync.files.write(log, []) ?? () }
+    provide { bloodsubsync.journal.Journal(log, a.vlc_mode) } {
+        if log.len() > 0 { std.Log.info("this log will be written to $log") }
+        try { work(a, beside, log)? } catch {
+            e => {
+                std.Log.error("$e")
+                1
+            },
+        }
+    }
+}
+
+priv fn work(a: bloodsubsync.cli.Args, beside: bool, log: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.Log } fails { Error } {
+    if a.extract_subs_from_stream is .Some(stream) { return extract(a, stream)? }
+    let inputs: Vec<str> = a.inputs.clone() ?? []
+    let path: str = a.reference.clone() ?? ""
+    if a.reference is .None || (inputs.len() == 1 && inputs[0] == path) {
+        let nothing: bloodsubsync.reference.Reference = bloodsubsync.reference.Reference.none()
+        return if bloodsubsync.sync.all(a, beside, mut nothing) { 0 } else { 1 }
+    }
+    std.Log.info("extracting speech segments from reference '$path'...")
+    let reference: bloodsubsync.reference.Reference = bloodsubsync.reference.read(a) catch { e => fail Error { why: "$e" } }
+    if bloodsubsync.speech.extent(reference.speech.speech()) is .None { fail Error { why: "no speech found in the reference" } }
+    std.Log.info("...done")
+    let array: str = array_of(path)
+    if (a.make_test_case || a.serialize_speech) && !bloodsubsync.reference.is_array(path) {
+        std.Log.info("serializing speech...")
+        let data: Vec<u8> = bloodsubsync.npz.write(reference.speech.speech()) catch { e => fail Error { why: "$e" } }
+        bloodsubsync.files.write(array, data) catch { e => fail Error { why: "$e" } }
+        std.Log.info("...done")
+    }
+    if a.serialize_speech && inputs.len() == 0 {
+        std.Log.info("unsynchronized subtitle file not specified; skipping synchronization")
+        return 0
+    }
+    let good: bool = bloodsubsync.sync.all(a, beside, mut reference)
+    if a.make_test_case {
+        let files: Vec<str> = [log.clone(), inputs[0].clone()]
+        if good { files.push(a.output.clone() ?? "") }
+        files.push(if reference.subtitles is .Some(_) { path.clone() } else { array.clone() })
+        pack(path, files)?
+        if !a.serialize_speech && !bloodsubsync.reference.is_array(path) { std.sys.Fs.remove(array) ?? () }
+    }
+    if good { 0 } else { 1 }
+}
+
+/// Where the speech of a reference is saved.
+priv fn array_of(path: str) -> str { "${bloodsubsync.reference.stem(path)}.npz" }
+
+/// Puts the files into `<reference>.<date>.tar.gz`, in a directory of the same name.
+priv fn pack(reference: str, files: [str]) needs { std.sys.Fs, std.sys.Clock, std.Log } fails { Error } {
+    let dir: str = "$reference.${stamp()}"
+    std.Log.info("creating test archive $dir.tar.gz...")
+    let root: str = std.path.file_name(dir) ?? "test-case"
+    let out: Vec<u8> = []
+    let w: tar.Writer = tar.Writer.new()
+    try {
+        w.write_entry(tar.Header.dir(root), [], mut out)?
+        for file in files {
+            let data: Vec<u8> = std.sys.Fs.read(file) ?? { continue }
+            w.write_entry(tar.Header.file("$root/${std.path.file_name(file) ?? file}", data.len()), data, mut out)?
+        }
+        w.finish(mut out)?
+    } catch { _ => fail Error { why: "the test archive could not be made" } }
+    bloodsubsync.files.write("$dir.tar.gz", std.compress.gzip.compress(out)) catch { e => fail Error { why: "$e" } }
+    std.Log.info("...done")
+}
+
+/// The local time as `2026-12-30-21-05-59`.
+priv fn stamp() -> str needs { std.sys.Clock } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let t: std.time.DateTime = std.time.local(now) ?? std.time.at_offset(now, 0)
+    let out: str = "${t.date.year}"
+    for part in [t.date.month.to_u64(), t.date.day.to_u64(), t.time.hour.to_u64(), t.time.minute.to_u64(), t.time.second.to_u64()] {
+        out.push("-")
+        bloodsubsync.time.push_padded(mut out, part, 2)
+    }
+    out
+}
+
+/// Has ffmpeg write a subtitle stream of the reference.
+priv fn extract(a: bloodsubsync.cli.Args, stream: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.Log } fails { Error } {
+    let full: str = if stream.starts_with("0:") { stream.clone() } else if stream.starts_with("s:") { "0:$stream" } else { "0:s:$stream" }
+    std.Log.info("attempting to extract subtitles to ${a.output.clone() ?? "stdout"} ...")
+    let argv: Vec<str> = [bloodsubsync.reference.tool(a, "ffmpeg"), "-y", "-nostdin", "-loglevel", "fatal", "-i", a.reference.clone() ?? "", "-map", full, "-f", "srt", a.output.clone() ?? "-"]
+    let o: std.sys.BytesOutput = bloodsubsync.media.output(argv) catch { e => fail Error { why: "$e" } }
+    if o.stderr.len() > 0 { std.sys.Stdio.write_err_bytes(o.stderr) ?? () }
+    if !bloodsubsync.media.succeeded(o) {
+        let code: u8 = if o.status is .Code { code } { code } else { 1 }
+        std.Log.error("ffmpeg unable to extract subtitles from reference; return code $code")
+        return std.num.max(code, 1)
+    }
+    if a.output is .None { std.sys.Stdio.write_out(o.stdout) catch { e => fail Error { why: "$e" } } }
+    std.Log.info("...done")
+    0
+}
+
+/// Checks the arguments and fills in what they leave open. Returns whether the outputs go next to the
+/// inputs.
+priv fn prepare(mut a: bloodsubsync.cli.Args) -> bool needs { std.sys.Fs, std.sys.Stdio, std.Log } fails { Error } {
+    check_values(a)?
+    let given: Vec<str> = a.inputs.clone() ?? []
+    if a.reference is .None && (a.apply_offset_seconds == 0.0 || given.len() == 0) {
+        fail misuse("`reference` required unless `--apply-offset-seconds` specified")
+    }
+    let path: str = a.reference.clone() ?? ""
+    let remote: bool = bloodsubsync.reference.is_remote(path)
+    let beside: bool = false
+    if a.apply_offset_seconds != 0.0 && given.len() == 0 {
+        given.push(path.clone())
+    } else if given.len() > 1 && !a.overwrite_input {
+        fail misuse("cannot specify multiple input srt files without overwriting")
+    } else if given.len() > 1 && a.make_test_case {
+        fail misuse("cannot specify multiple input srt files for test cases")
+    } else if given.len() == 0 && !remote && a.extract_subs_from_stream is .None && !a.make_test_case && !a.serialize_speech && std.sys.Stdio.is_tty(0) {
+        std.Log.info("no input srt specified; detecting input srt from reference")
+        given = siblings(path)
+        for found in given { std.Log.info("detected input srt: $found") }
+        if given.len() == 0 { std.Log.info("no input srt detected from reference") }
+        if given.len() > 1 && a.output is .Some(_) {
+            fail misuse("detected multiple input srt files but an output file was specified; re-run with --overwrite-input or a single input")
+        }
+        if given.len() > 0 && a.output is .None && !a.overwrite_input {
+            beside = true
+            std.Log.info("writing synced output alongside each input as <name>.synced.srt; pass --overwrite-input to overwrite the input file(s) in place instead")
+        }
+    }
+    if a.make_test_case && (given.len() == 0 || a.output is .None) { fail misuse("need to specify input and output srt files for test cases") }
+    if a.overwrite_input {
+        if a.extract_subs_from_stream is .Some(_) { fail misuse("input overwriting not allowed for extracting subtitles from reference") }
+        if given.len() == 0 { fail misuse("need to specify input srt if --overwrite-input is specified since we cannot overwrite stdin") }
+        if a.output is .Some(_) { fail misuse("overwrite input set but output file specified; refusing to run in case this was not intended") }
+    }
+    if a.extract_subs_from_stream is .Some(_) {
+        if a.make_test_case { fail misuse("test case is for sync and not subtitle extraction") }
+        if given.len() > 0 { fail misuse("stream specified for reference subtitle extraction; -i flag for sync input not allowed") }
+    }
+    if a.reference is .Some(_) && !remote && !opens(path, .Read) { fail Error { why: refusal("read reference", path) } }
+    for input in given { if !opens(input, .Read) { fail Error { why: refusal("read input subtitles", input) } } }
+    let targets: Vec<(str, str)> = []
+    if a.output is .Some(o) { targets.push(("write output subtitles", o.clone())) }
+    if a.make_test_case || a.serialize_speech { targets.push(("write speech array", array_of(path))) }
+    for (what, target) in targets {
+        if (std.sys.Fs.exists(target) ?? false) && !opens(target, .WriteOnly) { fail Error { why: refusal(what, target) } }
+    }
+    if a.merge_with_reference && bloodsubsync.subtitles.Kind.of(bloodsubsync.reference.extension(path)) is .None {
+        fail Error { why: "merging synced output with reference only valid when reference composed of subtitles" }
+    }
+    a.inputs = .Some(given)
+    beside
+}
+
+priv fn refusal(what: str, path: str) -> str { "unable to $what $path; try ensuring file exists and has correct permissions" }
+
+priv fn opens(path: str, how: std.sys.OpenHow) -> bool needs { std.sys.Fs } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, how) ?? { return false }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+/// The rates the webrtc detector was made for.
+priv const RATES: [i64; 4] = [8000, 16000, 32000, 48000]
+
+priv fn check_values(a: bloodsubsync.cli.Args) fails { Error } {
+    if a.vad is .Some(v) && a.whisper_weights is .None {
+        if !bloodsubsync.reference.DETECTORS.any({ d => d == v }) {
+            let why: str = if v.contains("silero") || v.starts_with("fused") { " (it needs PyTorch, which this port does without)" } else { "" }
+            fail misuse("invalid --vad ${bloodsubsync.text.quoted(v)}$why; choose one of: ${std.text.join(bloodsubsync.reference.DETECTORS[0..].to_vec(), ", ")}")
+        }
+    }
+    let loudness: bool = (a.vad.clone() ?? "").contains("auditok")
+    if !RATES.any({ r => r == a.frame_rate }) && !(loudness && a.frame_rate >= 100 && a.frame_rate <= 768000) {
+        fail misuse("invalid --frame-rate ${a.frame_rate}; webrtc knows 8000, 16000, 32000 and 48000")
+    }
+    if a.start_seconds < 0 { fail misuse("--start-seconds must not be negative") }
+    if a.max_subtitle_seconds < 0.0 { fail misuse("--max-subtitle-seconds must not be negative") }
+    if a.max_duration_seconds is .Some(m) && m <= 0.0 { fail misuse("--max-duration-seconds must be positive") }
+    for name in [a.encoding.clone(), a.output_encoding.clone(), a.reference_encoding.clone() ?? "infer"] {
+        if name == "infer" || name == "same" { continue }
+        let _ = bloodsubsync.charset.find(name) catch { e => fail misuse("$e") }
+    }
+}
+
+/// The srt files next to the reference that share its name, except the outputs of earlier runs.
+pub fn siblings(reference: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir: str = std.path.parent(reference) ?? ""
+    let base: str = std.path.file_name(reference) ?? { return [] }
+    let stem: str = bloodsubsync.reference.stem(base)
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(if dir.len() == 0 { "." } else { dir }) ?? [] {
+        let name: str = entry.name.clone()
+        if bloodsubsync.reference.extension(name).lower() != "srt" || name.ends_with(".synced.srt") || name == base { continue }
+        let own: str = bloodsubsync.reference.stem(name)
+        if own == stem || own.starts_with("$stem.") { names.push(name) }
+    }
+    names.sort_by({ x, y => x.cmp(y) })
+    Vec.from_fn(names.len(), { i => std.path.join(dir, names[i]) })
+}

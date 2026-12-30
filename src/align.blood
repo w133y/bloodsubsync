@@ -1,0 +1,178 @@
+/// Finds the one offset, and the one framerate ratio, that lay the subtitles best over the
+/// reference speech.
+///
+/// Both signals are mapped from 0..1 to -1..1, so agreeing on silence counts as much as agreeing on
+/// speech, and correlated at every offset at once through the Fourier transform.
+namespace bloodsubsync.align
+
+/// The golden-section search looks for a framerate ratio between these.
+pub const MIN_FRAMERATE_RATIO: f64 = 0.9
+pub const MAX_FRAMERATE_RATIO: f64 = 1.1
+
+/// Rounding in the transforms stays far below this, and two scores never differ by less unless they
+/// are the same.
+priv const SCORE_TOLERANCE: f64 = 1e-5
+
+/// How far to move the subtitles, in samples, and how well they fit there.
+@derive(Copy, Eq, Show)
+pub struct Match {
+    pub offset: i64
+    pub score: f64
+}
+
+/// There is nothing to align on one of the sides.
+@derive(Copy, Eq)
+pub struct EmptySpeech {
+    pub reference: u64
+    pub subtitles: u64
+}
+
+impl std.Show for EmptySpeech {
+    fn show(e: EmptySpeech, mut out: str) {
+        out.push("cannot align empty speech data (reference length=${e.reference}, subtitle length=${e.subtitles}); the reference or subtitles may contain no detectable speech")
+    }
+}
+
+/// The reference speech with its spectrum, kept while the transform size stays the same.
+pub struct Reference {
+    priv speech: Vec<f64>
+    priv plan: bloodsubsync.fft.Plan
+    priv re: Vec<f64>
+    priv im: Vec<f64>
+}
+
+pub fn Reference.new(move speech: Vec<f64>) -> Reference {
+    Reference { speech, plan: bloodsubsync.fft.Plan.new(1), re: [], im: [] }
+}
+
+pub fn Reference.speech(r: Reference) -> [f64] { r.speech.view_of() }
+
+/// Makes `r.re + i*r.im` the spectrum of the reference over `size` points.
+priv fn Reference.fit(mut r: Reference, size: u64) {
+    if r.plan.size == size { return }
+    r.plan = bloodsubsync.fft.Plan.new(size)
+    r.re = Vec.filled(size, 0.0)
+    r.im = Vec.filled(size, 0.0)
+    for i in 0..r.speech.len() { r.re[i] = 2.0 * r.speech[i] - 1.0 }
+    r.plan.forward(mut r.re, mut r.im)
+}
+
+/// The best match for every signal in `subtitles`, moved by at most `max_offset` samples either way.
+pub fn Reference.matches(mut r: Reference, subtitles: [Vec<f64>], max_offset: u64) -> Vec<Match> fails { EmptySpeech } {
+    let out: Vec<Match> = []
+    for s in subtitles {
+        if r.speech.len() == 0 || s.len() == 0 { fail EmptySpeech { reference: r.speech.len(), subtitles: s.len() } }
+    }
+    let at: u64 = 0
+    while at < subtitles.len() {
+        // two real signals travel through one complex transform
+        let pair: bool = at + 1 < subtitles.len()
+        let longest: u64 = if pair { std.num.max(subtitles[at].len(), subtitles[at + 1].len()) } else { subtitles[at].len() }
+        let size: u64 = power_of_two(r.speech.len() + longest)
+        r.fit(size)
+        let re: Vec<f64> = Vec.filled(size, 0.0)
+        let im: Vec<f64> = Vec.filled(size, 0.0)
+        for i in 0..subtitles[at].len() { re[i] = 2.0 * subtitles[at][i] - 1.0 }
+        if pair {
+            for i in 0..subtitles[at + 1].len() { im[i] = 1.0 - 2.0 * subtitles[at + 1][i] }
+        }
+        r.plan.forward(mut re, mut im)
+        let scale: f64 = 1.0 / size.to_f64()
+        for i in 0..size {
+            let (a, b, c, d) = (re[i], -im[i], r.re[i], r.im[i])
+            re[i] = (a * c - b * d) * scale
+            im[i] = (a * d + b * c) * scale
+        }
+        r.plan.inverse(mut re, mut im)
+        out.push(peak(re, r.speech.len(), subtitles[at].len(), max_offset))
+        if pair { out.push(peak(im, r.speech.len(), subtitles[at + 1].len(), max_offset)) }
+        at += 2
+    }
+    out
+}
+
+priv fn power_of_two(least: u64) -> u64 {
+    let n: u64 = 1
+    while n < least { n *= 2 }
+    n
+}
+
+/// The highest score within reach, at the offset nearest to zero that has it. `scores[o]` is the
+/// score at offset `o`, with the negative offsets at the end.
+priv fn peak(scores: [f64], reference: u64, subtitles: u64, max_offset: u64) -> Match {
+    // beyond the overlap every score is zero, so one offset past it stands for all of them
+    let ahead: u64 = std.num.min(max_offset, reference)
+    let back: u64 = std.num.min(max_offset, subtitles)
+    let best: Match = Match { offset: 0, score: scores[0] }
+    for o in 1..std.num.max(ahead, back) + 1 {
+        if o <= ahead {
+            let score: f64 = if o == reference { 0.0 } else { scores[o] }
+            if score > best.score + SCORE_TOLERANCE { best = Match { offset: o.to_i64(), score } }
+        }
+        if o <= back {
+            let score: f64 = if o == subtitles { 0.0 } else { scores[scores.len() - o] }
+            if score > best.score + SCORE_TOLERANCE { best = Match { offset: -o.to_i64(), score } }
+        }
+    }
+    best
+}
+
+/// A golden-section search for the lowest value of a function with one valley. It asks for one
+/// value at a time through `probe` and learns it through `tell`.
+pub struct Golden {
+    priv a: f64
+    priv b: f64
+    priv c: f64
+    priv d: f64
+    priv at_c: f64 = 0.0
+    priv at_d: f64 = 0.0
+    priv width: f64
+    /// Values asked for so far, and how many there will be.
+    priv asked: u64 = 0
+    pub steps: u64
+    priv low: bool = true
+}
+
+/// Searches `a..b` down to an interval of `tolerance`.
+pub fn Golden.new(a: f64, b: f64, tolerance: f64) -> Golden requires a < b && tolerance > 0.0 {
+    let h: f64 = b - a
+    let ratio: f64 = (std.f64.sqrt(5.0) - 1.0) / 2.0
+    let steps: u64 = std.f64.ceil(std.f64.ln(tolerance / h) / std.f64.ln(ratio)).to_u64()
+    Golden { a, b, c: a + (3.0 - std.f64.sqrt(5.0)) / 2.0 * h, d: a + ratio * h, width: h, steps }
+}
+
+/// The next place to look at, `.None` once the interval is small enough.
+pub fn Golden.probe(g: Golden) -> Option<f64> {
+    if g.asked == 0 { return .Some(g.c) }
+    if g.asked == 1 { return .Some(g.d) }
+    if g.asked > g.steps { return .None }
+    .Some(if g.low { g.c } else { g.d })
+}
+
+/// Whether the value asked for now belongs to the last step.
+pub fn Golden.is_last(g: Golden) -> bool { g.asked >= g.steps || g.steps == 1 }
+
+pub fn Golden.tell(mut g: Golden, value: f64) {
+    if g.asked == 0 {
+        g.at_c = value
+        g.asked = 1
+        return
+    }
+    if g.asked == 1 || !g.low { g.at_d = value } else { g.at_c = value }
+    g.asked += 1
+    // narrow to the side with the lower value and place the next probe there
+    let ratio: f64 = (std.f64.sqrt(5.0) - 1.0) / 2.0
+    g.low = g.at_c < g.at_d
+    g.width *= ratio
+    if g.low {
+        g.b = g.d
+        g.d = g.c
+        g.at_d = g.at_c
+        g.c = g.a + (3.0 - std.f64.sqrt(5.0)) / 2.0 * g.width
+    } else {
+        g.a = g.c
+        g.c = g.d
+        g.at_c = g.at_d
+        g.d = g.a + ratio * g.width
+    }
+}

@@ -1,0 +1,28 @@
+namespace bloodsubsync.split
+
+/// A cue of a second about every three seconds, `shift(i)` too early. The rhythm does not repeat within
+/// the offsets tried.
+priv fn cues(count: u64, shift: |u64| -> f64) -> Vec<bloodsubsync.time.Span> {
+    Vec.from_fn(count, { i =>
+        let at: i64 = bloodsubsync.time.from_seconds(20.0 + (i * 3).to_f64() + (i * i * 7 % 23).to_f64() * 0.08 - shift(i))
+        bloodsubsync.time.Span { start: at, end: at + bloodsubsync.time.SECOND }
+    })
+}
+
+test "the offset changes where the subtitles were cut" {
+    let spoken: Vec<bool> = Vec.filled(40, true)
+    let truth: Vec<bloodsubsync.time.Span> = cues(40, { _ => 0.0 })
+    let reference: Vec<f64> = bloodsubsync.speech.from_spans(truth, spoken, 0.0, 1.0)?
+    let o: Options = Options { penalty: 500.0, length_penalty: 0.25, max_offset: 1500, subsample: 1 }
+    let found: Offsets = offsets(reference, cues(40, { i => if i < 20 { 2.0 } else { 9.0 } }), spoken, 0.0, o)
+    let parts: Vec<Segment> = segments(found.samples)
+    assert parts.len() == 2
+    assert parts[0].cues == 20
+    assert parts[0].offset == 200.0
+    assert parts[1].offset == 900.0
+}
+
+test "median takes the middle" {
+    assert median([3.0, 1.0, 2.0]) == 2.0
+    assert median([4.0, 1.0, 2.0, 3.0]) == 2.5
+}

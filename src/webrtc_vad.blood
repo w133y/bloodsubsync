@@ -1,0 +1,306 @@
+/// WebRTC's voice activity detector: two Gaussian mixtures, one for speech and one for noise, that
+/// keep adapting to the audio they are shown.
+///
+/// Ported from the fixed-point C in the WebRTC project (see THIRD_PARTY_NOTICES.md), for 10 ms
+/// windows in its most aggressive mode, the only setting bloodsubsync uses.
+namespace bloodsubsync.webrtc
+
+/// Mixture components: two Gaussians for each of the six bands.
+priv const TABLE: u64 = 12
+
+priv const NOISE_WEIGHTS: [i32; 12] = [34, 62, 72, 66, 53, 25, 94, 66, 56, 62, 75, 103]
+priv const SPEECH_WEIGHTS: [i32; 12] = [48, 82, 45, 87, 50, 47, 80, 46, 83, 41, 78, 81]
+priv const NOISE_MEANS: [i32; 12] = [6738, 4892, 7065, 6715, 6771, 3369, 7646, 3863, 7820, 7266, 5020, 4362]
+priv const SPEECH_MEANS: [i32; 12] = [8306, 10085, 10078, 11823, 11843, 6309, 9473, 9571, 10879, 7581, 8180, 7483]
+priv const NOISE_STDS: [i32; 12] = [378, 1064, 493, 582, 688, 593, 474, 697, 475, 688, 421, 455]
+priv const SPEECH_STDS: [i32; 12] = [555, 505, 567, 524, 585, 1231, 509, 828, 492, 1540, 1079, 850]
+
+priv const SPECTRUM_WEIGHT: [i32; 6] = [6, 8, 10, 12, 14, 16]
+priv const MIN_DIFFERENCE: [i32; 6] = [544, 544, 576, 576, 576, 576]
+priv const MAX_SPEECH: [i32; 6] = [11392, 11392, 11520, 11520, 11520, 11520]
+priv const MAX_NOISE: [i32; 6] = [9216, 9088, 8960, 8832, 8704, 8576]
+priv const MIN_SPEECH_MEAN: [i32; 2] = [640, 768]
+
+/// Narrowest standard deviation either model may shrink to.
+priv const MIN_STD: i32 = 384
+
+/// Speech windows in a row that earn the long hangover.
+priv const MAX_SPEECH_RUN: i32 = 6
+
+/// Windows still reported as speech after a short or a long run of it.
+priv const HANGOVER_SHORT: i32 = 6
+priv const HANGOVER_LONG: i32 = 9
+
+/// Log likelihood ratios that call a window speech, in one band and over all of them.
+priv const LOCAL_THRESHOLD: i32 = 94
+priv const GLOBAL_THRESHOLD: i32 = 1100
+
+pub struct Vad {
+    priv resampler: Resampler
+    priv bank: FilterBank
+    priv noise_means: [i32; 12]
+    priv speech_means: [i32; 12]
+    priv noise_stds: [i32; 12]
+    priv speech_stds: [i32; 12]
+    priv frames: i32 = 0
+    priv hangover: i32 = 0
+    priv speech_run: i32 = 0
+    /// Age and value of the 16 quietest readings of every band.
+    priv ages: [i32; 96] = [0; 96]
+    priv quietest: [i32; 96] = [10000; 96]
+    priv floor: [i32; 6] = [1600; 6]
+}
+
+pub fn Vad.new() -> Vad {
+    Vad {
+        resampler: Resampler.new(),
+        bank: FilterBank {},
+        noise_means: NOISE_MEANS,
+        speech_means: SPEECH_MEANS,
+        noise_stds: NOISE_STDS,
+        speech_stds: SPEECH_STDS,
+    }
+}
+
+/// Probability of a reading under one Gaussian (Q20) and its distance from the mean over the
+/// variance (Q11).
+@derive(Copy)
+priv struct Likelihood {
+    priv p: i32
+    priv delta: i32
+}
+
+/// `num / den` the way WebRTC guards it.
+@overflow(wrap)
+@inline
+priv fn divide(num: i32, den: i32) -> i32 {
+    if den != 0 { num / den } else { 0x7FFFFFFF }
+}
+
+@overflow(wrap)
+priv fn gaussian(x: i32, mean: i32, std_dev: i32) -> Likelihood {
+    let inv: i32 = s16(divide(131072 + (std_dev >> 1), std_dev))
+    let half: i32 = inv >> 2
+    let inv2: i32 = s16((half * half) >> 2)
+    let away: i32 = s16(s16(x << 3) - mean)
+    let delta: i32 = s16((inv2 * away) >> 10)
+    let exponent: i32 = (delta * away) >> 9
+    let e: i32 = 0
+    if exponent < 22005 {
+        let t: i32 = s16(-s16((5909 * exponent) >> 12))
+        e = s16((0x400 | (t & 0x3FF)) >> (((~t) >> 10) + 1))
+    }
+    Likelihood { p: inv * e, delta }
+}
+
+/// Shifts both means of `band` by `offset` and returns their weighted sum.
+@overflow(wrap)
+priv fn shift_means(mut means: [i32; 12], band: u64, offset: i32, weights: [i32; 12]) -> i32 {
+    means[band] = s16(means[band] + offset)
+    means[band + BANDS] = s16(means[band + BANDS] + offset)
+    means[band] * weights[band] + means[band + BANDS] * weights[band + BANDS]
+}
+
+/// The smoothed noise floor of `band`: a median of the lowest readings from the last 100 windows.
+@overflow(wrap)
+priv fn Vad.noise_floor(mut v: Vad, x: i32, band: u64) -> i32 {
+    let base: u64 = band * 16
+    for i in 0..16 {
+        if v.ages[base + i] != 100 {
+            v.ages[base + i] += 1
+        } else {
+            for j in i..15 {
+                v.quietest[base + j] = v.quietest[base + j + 1]
+                v.ages[base + j] = v.ages[base + j + 1]
+            }
+            v.ages[base + 15] = 101
+            v.quietest[base + 15] = 10000
+        }
+    }
+    let at: u64 = 0
+    while at < 16 && x >= v.quietest[base + at] {
+        at += 1
+    }
+    if at < 16 {
+        let i: u64 = 15
+        while i > at {
+            v.quietest[base + i] = v.quietest[base + i - 1]
+            v.ages[base + i] = v.ages[base + i - 1]
+            i -= 1
+        }
+        v.quietest[base + at] = x
+        v.ages[base + at] = 1
+    }
+    let median: i32 = 1600
+    if v.frames > 2 {
+        median = v.quietest[base + 2]
+    } else if v.frames > 0 {
+        median = v.quietest[base]
+    }
+    let alpha: i32 = 0
+    if v.frames > 0 {
+        alpha = if median < v.floor[band] { 6553 } else { 32439 }
+    }
+    let smooth: i32 = (alpha + 1) * v.floor[band] + (32767 - alpha) * median + 16384
+    v.floor[band] = s16(smooth >> 15)
+    v.floor[band]
+}
+
+/// The noise model's share of an update: only the variance, the mean is common to both paths.
+@overflow(wrap)
+priv fn noise_std(std_dev: i32, x: i32, mean: i32, delta: i32, share: i32) -> i32 {
+    let gap: i32 = s16(x - (mean >> 3))
+    let spread: i32 = ((delta * gap) >> 3) - 4096
+    let grow: i32 = (((share + 2) >> 2) * spread) >> 14
+    let step: i32 = if grow > 0 { s16(divide(grow, std_dev)) } else { s16(-s16(divide(-grow, std_dev))) }
+    let next: i32 = s16(std_dev + (s16(step + 32) >> 6))
+    if next < MIN_STD { MIN_STD } else { next }
+}
+
+@overflow(wrap)
+priv fn speech_std(std_dev: i32, x: i32, mean: i32, delta: i32, share: i32) -> i32 {
+    let gap: i32 = s16(x - s16((mean + 4) >> 3))
+    let spread: i32 = ((delta * gap) >> 3) - 4096
+    let grow: i32 = ((share >> 2) * spread) >> 4
+    let den: i32 = s16(std_dev * 10)
+    let step: i32 = if grow > 0 { s16(divide(grow, den)) } else { s16(-s16(divide(-grow, den))) }
+    let next: i32 = s16(std_dev + (s16(step + 128) >> 8))
+    if next < MIN_STD { MIN_STD } else { next }
+}
+
+/// Judges one window and teaches the matching model from it.
+@overflow(wrap)
+priv fn Vad.classify(mut v: Vad, f: Features) -> bool {
+    let speech: bool = false
+    if f.total > MIN_ENERGY {
+        let noise_delta: [i32; 12] = [0; 12]
+        let speech_delta: [i32; 12] = [0; 12]
+        let noise_share: [i32; 12] = [0; 12]
+        let speech_share: [i32; 12] = [0; 12]
+        let ratio_sum: i32 = 0
+        for band in 0..BANDS {
+            let x: i32 = f.band[band]
+            let n0: Likelihood = gaussian(x, v.noise_means[band], v.noise_stds[band])
+            let n1: Likelihood = gaussian(x, v.noise_means[band + BANDS], v.noise_stds[band + BANDS])
+            let s0: Likelihood = gaussian(x, v.speech_means[band], v.speech_stds[band])
+            let s1: Likelihood = gaussian(x, v.speech_means[band + BANDS], v.speech_stds[band + BANDS])
+            noise_delta[band] = n0.delta
+            noise_delta[band + BANDS] = n1.delta
+            speech_delta[band] = s0.delta
+            speech_delta[band + BANDS] = s1.delta
+            let first_noise: i32 = NOISE_WEIGHTS[band] * n0.p
+            let first_speech: i32 = SPEECH_WEIGHTS[band] * s0.p
+            let h0: i32 = first_noise + NOISE_WEIGHTS[band + BANDS] * n1.p
+            let h1: i32 = first_speech + SPEECH_WEIGHTS[band + BANDS] * s1.p
+            let shift0: i32 = if h0 == 0 { 31 } else { norm_i32(h0) }
+            let shift1: i32 = if h1 == 0 { 31 } else { norm_i32(h1) }
+            let ratio: i32 = shift0 - shift1
+            ratio_sum += ratio * SPECTRUM_WEIGHT[band]
+            if ratio * 4 > LOCAL_THRESHOLD {
+                speech = true
+            }
+            let q0: i32 = s16(h0 >> 12)
+            if q0 > 0 {
+                noise_share[band] = s16(divide((first_noise & -4096) << 2, q0))
+                noise_share[band + BANDS] = s16(16384 - noise_share[band])
+            } else {
+                noise_share[band] = 16384
+            }
+            let q1: i32 = s16(h1 >> 12)
+            if q1 > 0 {
+                speech_share[band] = s16(divide((first_speech & -4096) << 2, q1))
+                speech_share[band + BANDS] = s16(16384 - speech_share[band])
+            }
+        }
+        if ratio_sum >= GLOBAL_THRESHOLD {
+            speech = true
+        }
+        let ceiling: i32 = 12800
+        for band in 0..BANDS {
+            let x: i32 = f.band[band]
+            let floor: i32 = v.noise_floor(x, band)
+            let overall: i32 = s16(shift_means(mut v.noise_means, band, 0, NOISE_WEIGHTS) >> 6)
+            for k in 0..2 {
+                let g: u64 = band + k * BANDS
+                let noise_mean: i32 = v.noise_means[g]
+                let speech_mean: i32 = v.speech_means[g]
+                let next: i32 = noise_mean
+                if !speech {
+                    let d: i32 = s16((noise_share[g] * noise_delta[g]) >> 11)
+                    next = s16(noise_mean + s16((d * 655) >> 22))
+                }
+                let drift: i32 = s16((floor << 4) - overall)
+                next = s16(next + s16((drift * 154) >> 9))
+                let least: i32 = (k.to_i32() + 5) << 7
+                if next < least {
+                    next = least
+                }
+                let most: i32 = (72 + k.to_i32() - band.to_i32()) << 7
+                if next > most {
+                    next = most
+                }
+                v.noise_means[g] = next
+                if speech {
+                    let d: i32 = s16((speech_share[g] * speech_delta[g]) >> 11)
+                    let step: i32 = s16((d * 6554) >> 21)
+                    let up: i32 = s16(speech_mean + ((step + 1) >> 1))
+                    if up < MIN_SPEECH_MEAN[k] {
+                        up = MIN_SPEECH_MEAN[k]
+                    }
+                    if up > ceiling + 640 {
+                        up = ceiling + 640
+                    }
+                    v.speech_means[g] = up
+                    v.speech_stds[g] = speech_std(v.speech_stds[g], x, speech_mean, speech_delta[g], speech_share[g])
+                } else {
+                    v.noise_stds[g] = noise_std(v.noise_stds[g], x, noise_mean, noise_delta[g], noise_share[g])
+                }
+            }
+            let noise_all: i32 = shift_means(mut v.noise_means, band, 0, NOISE_WEIGHTS)
+            let speech_all: i32 = shift_means(mut v.speech_means, band, 0, SPEECH_WEIGHTS)
+            let apart: i32 = s16(s16(speech_all >> 9) - s16(noise_all >> 9))
+            if apart < MIN_DIFFERENCE[band] {
+                let short: i32 = s16(MIN_DIFFERENCE[band] - apart)
+                speech_all = shift_means(mut v.speech_means, band, s16((13 * short) >> 2), SPEECH_WEIGHTS)
+                noise_all = shift_means(mut v.noise_means, band, s16(-s16((3 * short) >> 2)), NOISE_WEIGHTS)
+            }
+            ceiling = MAX_SPEECH[band]
+            let above: i32 = s16(speech_all >> 7)
+            if above > ceiling {
+                let _ = shift_means(mut v.speech_means, band, -s16(above - ceiling), SPEECH_WEIGHTS)
+            }
+            let noisy: i32 = s16(noise_all >> 7)
+            if noisy > MAX_NOISE[band] {
+                let _ = shift_means(mut v.noise_means, band, -s16(noisy - MAX_NOISE[band]), NOISE_WEIGHTS)
+            }
+        }
+        v.frames += 1
+    }
+    if speech {
+        v.speech_run += 1
+        if v.speech_run > MAX_SPEECH_RUN {
+            v.speech_run = MAX_SPEECH_RUN
+            v.hangover = HANGOVER_LONG
+        } else {
+            v.hangover = HANGOVER_SHORT
+        }
+        return true
+    }
+    v.speech_run = 0
+    if v.hangover > 0 {
+        v.hangover -= 1
+        return true
+    }
+    false
+}
+
+/// Whether one 10 ms window of 16-bit little-endian mono PCM holds speech. `.None` when the rate
+/// or the window length is one the detector does not take; such a window leaves no trace.
+pub fn Vad.is_speech(mut v: Vad, pcm: [u8], rate: u64) -> Option<bool> {
+    let narrow: [i32; 80] = [0; 80]
+    if !v.resampler.narrow(pcm, rate, mut narrow) {
+        return .None
+    }
+    let features: Features = v.bank.measure(narrow)
+    .Some(v.classify(features))
+}

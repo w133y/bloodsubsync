@@ -1,0 +1,22 @@
+/// The expected values are those of Python's `timedelta`.
+namespace bloodsubsync.time
+
+test "seconds become the nearest microsecond, halves to even" {
+    assert from_seconds(1.5) == 1_500_000
+    assert from_seconds(0.0000005) == 0
+    assert from_seconds(0.0000015) == 2
+    assert from_seconds(-7.35) == -7_350_000
+}
+
+test "clock leaves out a fraction of zero" {
+    assert clock(3_723_000_000) == "1:02:03"
+    assert clock(90_500_000) == "0:01:30.500000"
+    assert clock(-1_000_000) == "-1 day, 23:59:59"
+    assert clock(2 * 86400 * SECOND) == "2 days, 0:00:00"
+}
+
+test "a stamp counts hours beyond a day" {
+    let out: str = ""
+    push_stamp(mut out, 100 * 3600 * 1000 + 61_005, ",")
+    assert out == "100:01:01,005"
+}

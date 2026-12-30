@@ -1,0 +1,173 @@
+/// The 48/32/16 kHz to 8 kHz decimators WebRTC runs in front of its voice activity detector.
+///
+/// Fixed-point code that has to match the C bit for bit: every value is an `i32` that wraps the way
+/// two's-complement C does, and `s16` marks each place the original stores to an `int16_t`.
+namespace bloodsubsync.webrtc
+
+/// Samples of 8 kHz audio in one 10 ms window.
+pub const NARROW: u64 = 80
+
+/// One third-order all-pass section and the memory it carries between calls.
+@derive(Copy)
+priv struct Chain {
+    priv s0: i32 = 0
+    priv s1: i32 = 0
+    priv s2: i32 = 0
+    priv s3: i32 = 0
+}
+
+/// Everything the 48 kHz path remembers from one window to the next.
+pub struct Resampler {
+    priv down_even: Chain = Chain {}
+    priv down_odd: Chain = Chain {}
+    priv low_delayed: Chain = Chain {}
+    priv low_even: Chain = Chain {}
+    priv low_even_odd: Chain = Chain {}
+    priv low_odd: Chain = Chain {}
+    priv history: [i32; 8] = [0; 8]
+    priv last_even: Chain = Chain {}
+    priv last_odd: Chain = Chain {}
+    priv half_wide: [i32; 2] = [0; 2]
+    priv half_narrow: [i32; 2] = [0; 2]
+}
+
+pub fn Resampler.new() -> Resampler {
+    Resampler {}
+}
+
+/// `(int16_t) x`.
+@inline
+priv fn s16(x: i32) -> i32 {
+    x.to_i16().to_i32()
+}
+
+/// Divides by 2^14, rounding toward zero the way the original does it.
+@overflow(wrap)
+@inline
+priv fn shift14(d: i32) -> i32 {
+    let q: i32 = d >> 14
+    if q < 0 { q + 1 } else { q }
+}
+
+@overflow(wrap)
+@inline
+priv fn chain_step(mut c: Chain, x: i32, k0: i32, k1: i32, k2: i32) -> i32 {
+    let a: i32 = c.s0 + ((x - c.s1 + 8192) >> 14) * k0
+    c.s0 = x
+    let b: i32 = c.s1 + shift14(a - c.s2) * k1
+    c.s1 = a
+    c.s3 = c.s2 + shift14(b - c.s3) * k2
+    c.s2 = b
+    c.s3
+}
+
+@inline
+priv fn upper(mut c: Chain, x: i32) -> i32 {
+    chain_step(mut c, x, 821, 6110, 12382)
+}
+
+@inline
+priv fn lower(mut c: Chain, x: i32) -> i32 {
+    chain_step(mut c, x, 3050, 9368, 15063)
+}
+
+@inline
+priv fn saturate(x: i32) -> i32 {
+    if x > 32767 {
+        32767
+    } else if x < -32768 {
+        -32768
+    } else {
+        x
+    }
+}
+
+/// Decimates 480 samples of 48 kHz audio to 80 samples at 8 kHz.
+@overflow(wrap)
+priv fn Resampler.from_48k(mut r: Resampler, wide: [i32; 480], mut narrow: [i32; 80]) {
+    // 48 -> 24 kHz
+    let half: [i32; 240] = [0; 240]
+    for i in 0..240 {
+        let even: i32 = lower(mut r.down_even, (wide[2 * i] << 15) + 16384)
+        let odd: i32 = upper(mut r.down_odd, (wide[2 * i + 1] << 15) + 16384)
+        half[i] = (even >> 1) + (odd >> 1)
+    }
+    // 24 kHz low pass, behind the 8 samples kept from the previous window
+    let low: [i32; 248] = [0; 248]
+    for i in 0..8 {
+        low[i] = r.history[i]
+    }
+    for i in 0..120 {
+        let even: i32 = half[2 * i]
+        let odd: i32 = half[2 * i + 1]
+        let delayed: i32 = r.low_odd.s0
+        let a: i32 = lower(mut r.low_delayed, delayed) >> 1
+        let b: i32 = upper(mut r.low_even, even) >> 1
+        low[8 + 2 * i] = (a + b) >> 15
+        let c: i32 = lower(mut r.low_even_odd, even) >> 1
+        let d: i32 = upper(mut r.low_odd, odd) >> 1
+        low[9 + 2 * i] = (c + d) >> 15
+    }
+    for i in 0..8 {
+        r.history[i] = low[240 + i]
+    }
+    // 24 -> 16 kHz, two outputs for every three inputs
+    let mid: [i32; 160] = [0; 160]
+    for m in 0..80 {
+        let p: u64 = 3 * m
+        mid[2 * m] = 16384 + 778 * low[p] - 2050 * low[p + 1] + 1087 * low[p + 2] + 23285 * low[p + 3] + 12903 * low[p + 4] - 3783 * low[p + 5] + 441 * low[p + 6] + 222 * low[p + 7]
+        mid[2 * m + 1] = 16384 + 222 * low[p + 1] + 441 * low[p + 2] - 3783 * low[p + 3] + 12903 * low[p + 4] + 23285 * low[p + 5] + 1087 * low[p + 6] - 2050 * low[p + 7] + 778 * low[p + 8]
+    }
+    // 16 -> 8 kHz
+    for i in 0..80 {
+        let even: i32 = lower(mut r.last_even, mid[2 * i]) >> 1
+        let odd: i32 = upper(mut r.last_odd, mid[2 * i + 1]) >> 1
+        narrow[i] = saturate((even + odd) >> 15)
+    }
+}
+
+/// Halves the rate of `count` samples of `wide` into the front of `out`.
+@overflow(wrap)
+priv fn halve(wide: [i32], count: u64, mut state: [i32; 2], mut out: [i32]) {
+    let a: i32 = state[0]
+    let b: i32 = state[1]
+    for i in 0..count / 2 {
+        let even: i32 = wide[2 * i]
+        let odd: i32 = wide[2 * i + 1]
+        let up: i32 = s16((a >> 1) + ((5243 * even) >> 14))
+        a = even - ((5243 * up) >> 12)
+        let down: i32 = s16((b >> 1) + ((1392 * odd) >> 14))
+        b = odd - ((1392 * down) >> 12)
+        out[i] = s16(up + down)
+    }
+    state[0] = a
+    state[1] = b
+}
+
+/// Brings one 10 ms window at `rate` Hz down to 8 kHz. Answers `false`, leaving the state alone,
+/// for a rate or window length the detector was never built for.
+pub fn Resampler.narrow(mut r: Resampler, pcm: [u8], rate: u64, mut out: [i32; 80]) -> bool {
+    if !(rate == 48000 || rate == 32000 || rate == 16000 || rate == 8000) || pcm.len() != rate / 50 {
+        return false
+    }
+    let wide: [i32; 480] = [0; 480]
+    let count: u64 = rate / 100
+    for i in 0..count {
+        let raw: u32 = pcm[2 * i].to_u32() | (pcm[2 * i + 1].to_u32() << 8)
+        wide[i] = raw.to_i16().to_i32()
+    }
+    if rate == 48000 {
+        r.from_48k(wide, mut out)
+    } else if rate == 32000 {
+        let mid: [i32; 160] = [0; 160]
+        halve(wide, 320, mut r.half_wide, mut mid)
+        halve(mid, 160, mut r.half_narrow, mut out)
+    } else if rate == 16000 {
+        halve(wide, 160, mut r.half_narrow, mut out)
+    } else {
+        for i in 0..NARROW {
+            out[i] = wide[i]
+        }
+    }
+    true
+}

@@ -1,0 +1,25 @@
+/// Where the messages of a run go.
+namespace bloodsubsync.journal
+
+/// Standard error, and `path` as well unless it is empty. `quiet` leaves only errors on standard error.
+pub layer Journal(path: str, quiet: bool): std.Log needs { std.sys.Stdio, std.sys.Fs } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { !(level is .Trace) && !(level is .Debug) }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        if !quiet || level is .Error {
+            let name: str = if level is .Warn { "WARNING" } else { level.as_str().upper() }
+            std.sys.Stdio.eprintln("$name: $msg")
+        }
+        if path.len() > 0 { append(path, "$msg\n") }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// A log that cannot be written must not stop the run.
+priv fn append(path: str, line: str) needs { std.sys.Fs } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Append) ?? { return }
+    std.sys.Fs.write_all(fd, line) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}

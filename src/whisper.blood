@@ -1,0 +1,138 @@
+/// Speech from a transcript: ffmpeg 8 and later can run whisper.cpp over the sound track.
+namespace bloodsubsync.whisper
+
+pub struct Options {
+    /// The ggml file of the model.
+    pub weights: str
+    pub language: Option<str> = .None
+    /// More options for the filter, as `key=value:key=value`.
+    pub extra: Option<str> = .None
+    /// The ggml file of a voice detector.
+    pub detector: Option<str> = .None
+}
+
+pub enum Error {
+    NoWeights { path: str },
+    /// ffmpeg was built without the filter.
+    NoFilter { ffmpeg: str },
+    Failed { code: str, tail: str },
+    Nothing,
+    /// ffmpeg could not be run at all.
+    Media { why: str },
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .NoWeights { path } => out.push("whisper weights not found: ${bloodsubsync.text.quoted(path)}. Pass an existing model file via --whisper-weights (e.g. a whisper.cpp ggml-*.bin); '~' is expanded for you."),
+            .NoFilter { ffmpeg } => out.push("the ffmpeg at '$ffmpeg' does not support the whisper filter. You need ffmpeg >= 8.0 built with --enable-whisper (libwhisper). Point --ffmpeg-path at such a build, or install one."),
+            .Failed { code, tail } => out.push("ffmpeg whisper transcription failed (return code $code):\n$tail"),
+            .Media { why } => out.push(why),
+            .Nothing => out.push("whisper transcription produced no subtitles; the audio may be silent, or the model/language may not match it."),
+        }
+    }
+}
+
+/// The language to ask for: the one given, English for English-only models, else whisper's own guess.
+pub fn language_of(o: Options) -> str {
+    if o.language is .Some(l) && l.len() > 0 { return l.clone() }
+    let name: str = (std.path.file_name(o.weights) ?? "").lower()
+    if name.ends_with(".en.bin") || name.contains(".en.") { "en" } else { "auto" }
+}
+
+/// A value as the option of a filter: `\`, `:` and `'` mean something else there.
+pub fn escaped(value: str) -> str {
+    let out: str = ""
+    for c in value.chars() {
+        if c == '\\' || c == ':' || c == '\'' { out.push("\\") }
+        out.push_char(c)
+    }
+    out
+}
+
+/// The `key=value` pairs of a list separated by colons, except those behind a backslash.
+pub fn filter_options(text: str) -> Vec<(str, str)> needs { std.Log } {
+    let out: Vec<(str, str)> = []
+    let from: u64 = 0
+    for at in 0..text.len() + 1 {
+        if at < text.len() && (text.byte(at) != ':' || (at > 0 && text.byte(at - 1) == '\\')) { continue }
+        let part: str = text[from..at].clone()
+        from = at + 1
+        if bloodsubsync.text.is_blank(part) { continue }
+        let pair: std.text.Pair = part.split_once("=") ?? {
+            std.Log.warn("ignoring malformed whisper option ${bloodsubsync.text.quoted(part)} (expected key=value)")
+            continue
+        }
+        out.push((bloodsubsync.text.strip(pair.before).to_owned(), pair.after.clone()))
+    }
+    out
+}
+
+/// The filter that writes the transcript to `destination`.
+pub fn filter(o: Options, destination: str) -> str needs { std.Log } {
+    let pairs: Vec<(str, str)> = [("model", escaped(o.weights)), ("language", language_of(o)), ("queue", "8")]
+    if o.detector is .Some(d) { pairs.push(("vad_model", escaped(d))) }
+    for (key, value) in filter_options(o.extra.clone() ?? "") {
+        if key == "model" || key == "format" || key == "destination" {
+            std.Log.warn("ignoring whisper option ${bloodsubsync.text.quoted(key)} (managed by bloodsubsync)")
+            continue
+        }
+        let known: bool = false
+        for (k, v) in mut pairs {
+            if k == key {
+                v = value.clone()
+                known = true
+            }
+        }
+        if !known { pairs.push((key.clone(), value.clone())) }
+    }
+    pairs.push(("format", "srt"))
+    pairs.push(("destination", escaped(destination)))
+    let out: str = "whisper"
+    for i in 0..pairs.len() {
+        let (key, value) = pairs[i]
+        out.push(if i == 0 { "=" } else { ":" })
+        out.push("$key=$value")
+    }
+    out
+}
+
+/// Whether ffmpeg knows the filter.
+priv fn supported(ffmpeg: str) -> bool needs { std.sys.Process } fails { Error } {
+    let o: std.sys.BytesOutput = bloodsubsync.media.output([ffmpeg.clone(), "-hide_banner", "-h", "filter=whisper"]) catch { e => fail .Media { why: "$e" } }
+    let said: str = std.text.from_utf8_lossy(o.stdout)
+    said.push(std.text.from_utf8_lossy(o.stderr))
+    !said.contains("Unknown filter") && said.lower().contains("whisper")
+}
+
+/// The signal of the transcript.
+pub fn speech(s: bloodsubsync.media.Source, o: Options) -> Vec<f64> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.Log } fails { Error } {
+    if !(std.sys.Fs.exists(o.weights) ?? false) { fail .NoWeights { path: o.weights.clone() } }
+    if !supported(s.ffmpeg)? { fail .NoFilter { ffmpeg: s.ffmpeg.clone() } }
+    let streams: u64 = bloodsubsync.media.text_streams(s).len()
+    if streams > 0 {
+        std.Log.warn("reference '${s.path}' already contains $streams embedded subtitle stream(s); those may be a better sync reference than whisper transcription -- consider '--vad subs_then_webrtc' or '--reference-stream s:0'.")
+    }
+    let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bloodsubsync") catch { e => fail .Media { why: "$e" } }
+    let destination: str = std.path.join(dir.path(), "whisper.srt")
+    let argv: Vec<str> = [s.ffmpeg.clone()]
+    argv.append_cloned(s.window())
+    for a in ["-loglevel", "error", "-nostdin", "-i", s.path.clone()] { argv.push(a.clone()) }
+    argv.append_cloned(s.track())
+    for a in ["-vn", "-af", filter(o, destination), "-f", "null", "-"] { argv.push(a.clone()) }
+    std.Log.info("transcribing reference audio with whisper (language=${language_of(o)}); this can take a while...")
+    let run: Option<std.sys.BytesOutput> = try bloodsubsync.media.output(argv)
+    let written: Vec<u8> = std.sys.Fs.read(destination) ?? []
+    std.r#test.TempDir.close(move dir) ?? ()
+    let done: std.sys.BytesOutput = run ?? { fail .NoFilter { ffmpeg: s.ffmpeg.clone() } }
+    if !bloodsubsync.media.succeeded(done) {
+        let lines: Vec<str> = bloodsubsync.text.strip(std.text.from_utf8_lossy(done.stderr)).to_owned().lines()
+        let from: u64 = if lines.len() > 5 { lines.len() - 5 } else { 0 }
+        let code: str = if done.status is .Code { code } { "$code" } else { "none" }
+        fail .Failed { code, tail: std.text.join(lines[from..lines.len()].to_vec(), "\n") }
+    }
+    if written.len() == 0 { fail .Nothing }
+    let (signal, _) = bloodsubsync.media.transcript_signal(written, s.start_seconds) ?? { fail .Nothing }
+    std.Log.info("...done; total of speech segments: ${bloodsubsync.text.float_repr(bloodsubsync.speech.total(signal))}")
+    signal
+}

@@ -1,0 +1,84 @@
+/// Speech detection by loudness: a stretch of loud windows that tolerates short pauses.
+///
+/// The rules follow the tokenizer of auditok (see THIRD_PARTY_NOTICES.md).
+namespace bloodsubsync.energy
+
+/// Windows are 10 ms long.
+priv const MIN_LENGTH: u64 = 20
+priv const MAX_LENGTH: u64 = 500
+priv const MAX_PAUSE: u64 = 25
+
+/// Mean square of a window at 50 dB, the least that counts as loud.
+priv const LOUD: i64 = 100_000
+
+@derive(Copy)
+pub struct Vad {
+    /// The window about to be read.
+    priv at: u64 = 0
+    /// The stretch being gathered: where it starts, how long it is, and how long its last pause is.
+    priv open: bool = false
+    priv start: u64 = 0
+    priv length: u64 = 0
+    priv pause: u64 = 0
+    /// The last stretch was cut at the length limit, so what follows may be short.
+    priv cut: bool = false
+}
+
+pub fn Vad.new() -> Vad { Vad {} }
+
+/// A stretch of speech: windows `from..to`.
+@derive(Copy, Eq, Show)
+pub struct Stretch {
+    pub from: u64
+    pub to: u64
+}
+
+/// Whether a window of 16-bit little-endian samples is loud.
+pub fn is_loud(pcm: [u8]) -> bool {
+    let n: u64 = pcm.len() / 2
+    let sum: i64 = 0
+    for i in 0..n {
+        let x: i64 = (pcm[2 * i].to_u16() | (pcm[2 * i + 1].to_u16() << 8)).to_i16().to_i64()
+        sum += x * x
+    }
+    n > 0 && sum >= LOUD * n.to_i64()
+}
+
+/// Closes the stretch being gathered and returns it if it is long enough.
+priv fn Vad.close(mut v: Vad, cut: bool) -> Option<Stretch> {
+    let kept: bool = v.length >= MIN_LENGTH || (v.length > 0 && v.cut)
+    let out: Stretch = Stretch { from: v.start, to: v.start + v.length }
+    v.start = out.to
+    v.length = 0
+    v.cut = kept && cut
+    if kept { .Some(out) } else { .None }
+}
+
+/// Takes the next window; returns a stretch when this window ends one.
+pub fn Vad.push(mut v: Vad, loud: bool) -> Option<Stretch> {
+    let now: u64 = v.at
+    v.at += 1
+    if !v.open {
+        if !loud { return .None }
+        v.open = true
+        v.start = now
+        v.length = 1
+        v.pause = 0
+        return .None
+    }
+    if !loud && v.pause >= MAX_PAUSE {
+        v.open = false
+        // a cut may leave nothing but the pause
+        if v.pause < v.length { return v.close(false) }
+        v.length = 0
+        return .None
+    }
+    v.length += 1
+    v.pause = if loud { 0 } else { v.pause + 1 }
+    if v.length >= MAX_LENGTH { v.close(true) } else { .None }
+}
+
+/// The stretch still open when the audio ends.
+pub fn Vad.finish(mut v: Vad) -> Option<Stretch> {
+    if v.open && v.length > v.pause { v.close(false) } else { .None }
+}

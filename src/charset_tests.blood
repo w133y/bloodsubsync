@@ -1,0 +1,67 @@
+namespace bloodsubsync.charset
+
+priv const UKRAINIAN: str = "1\n00:00:01,000 --> 00:00:03,000\nПривіт! Як твої справи?\n\n2\n00:00:04,000 --> 00:00:06,000\nЇжак і ґава живуть у лісі біля озера.\n"
+priv const RUSSIAN: str = "Я не знаю, что тебе сказать.\nПойдём отсюда, пока никто не видит.\n"
+priv const CHINESE: str = "我不知道你在说什么。\n他们已经走了，我们也该走了！\n"
+priv const JAPANESE: str = "何を言っているのか分からない。\nもう行かなくちゃ。ありがとう！\n"
+priv const KOREAN: str = "무슨 말을 하는지 모르겠어요.\n우리는 이제 가야 합니다.\n"
+
+test "names are found whatever their case and punctuation" {
+    assert find("UTF8")? == .Utf8 { marked: false }
+    assert find("Windows-1251")?.name() == "WINDOWS-1251"
+    assert find("cp1251")?.name() == "WINDOWS-1251"
+    assert find("latin_1")?.name() == "ISO-8859-1"
+    assert find("cp866")?.name() == "IBM866"
+    assert (try find("klingon")) is .Err(.Unknown { label: _ })
+}
+
+test "text survives the way to bytes and back in every set that has its letters" {
+    for (text, names) in [
+        (UKRAINIAN, "utf-8 utf-8-sig utf-16 utf-16-be utf-32 cp1251 koi8-u gb18030"),
+        (RUSSIAN, "cp1251 koi8-r iso8859-5 cp866 mac-cyrillic cp855"),
+        (CHINESE, "gb18030 utf-16"), (JAPANESE, "shift_jis euc-jp"), (KOREAN, "euc-kr"),
+    ] {
+        for name in names.split(" ") {
+            let c: Charset = find(name)?
+            assert decode(encode(text, c)?, c) == text
+        }
+    }
+}
+
+test "GB18030 reaches beyond its two byte part" {
+    let bytes: Vec<u8> = encode("é😀", .Gb18030)?
+    assert bytes == [0xA8, 0xA6, 0x94, 0x39, 0xFC, 0x36]
+}
+
+test "what a set does not have is an error on writing and U+FFFD on reading" {
+    let e: std.Result<Vec<u8>, Error> = try encode("ї", find("latin-1")?)
+    assert e is .Err(.Unencodable { character: _, name: _ })
+    assert decode([0x61, 0xFF], .Utf8 { marked: false }) == "a\u{FFFD}"
+    assert decode([0x81], find("shift_jis")?) == "\u{FFFD}"
+}
+
+test "a byte order mark is no text" {
+    assert decode([0xEF, 0xBB, 0xBF, 0x61], .Utf8 { marked: false }) == "a"
+    assert decode([0xFE, 0xFF, 0x00, 0x61], .Utf16 { big: false, marked: true }) == "a"
+}
+
+test "the set of a file is guessed from its bytes" {
+    assert detect("plain") == .Ascii
+    assert detect("") == .Ascii
+    assert detect(UKRAINIAN) == .Utf8 { marked: false }
+    for (text, names) in [
+        (UKRAINIAN, "cp1251 koi8-u utf-16 utf-16-le utf-8-sig"), (RUSSIAN, "cp1251 koi8-r cp866 iso8859-5"),
+        (CHINESE, "gb18030"), (JAPANESE, "shift_jis euc-jp"), (KOREAN, "euc-kr"),
+        ("Příliš žluťoučký kůň úpěl ďábelské ódy", "cp1250 iso8859-2"),
+        ("Zażółć gęślą jaźń", "cp1250 iso8859-2"),
+        ("Où est la bibliothèque ? Ça va être très drôle…", "cp1252"),
+        ("Bugün çok güzel bir gün, değil mi? Işık söndü.", "cp1254"),
+        ("Δεν ξέρω τι να σου πω. Πάμε να φύγουμε.", "cp1253"),
+        ("אני לא יודע מה להגיד לך", "cp1255"), ("لا أعرف ماذا أقول لك", "cp1256"),
+    ] {
+        for name in names.split(" ") {
+            let bytes: Vec<u8> = encode(text, find(name)?)?
+            assert decode(bytes, detect(bytes)) == text
+        }
+    }
+}

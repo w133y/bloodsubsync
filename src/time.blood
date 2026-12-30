@@ -1,0 +1,72 @@
+/// Time spans in whole microseconds, with the rounding of Python's `timedelta`.
+namespace bloodsubsync.time
+
+pub const SECOND: i64 = 1_000_000
+pub const MILLISECOND: i64 = 1000
+
+/// When a cue appears and disappears.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: i64
+    pub end: i64
+}
+
+/// `timedelta(seconds=x)`. The whole seconds convert exactly; only the fraction is rounded, halves
+/// to an even total.
+pub fn from_seconds(x: f64) -> i64 {
+    let whole: f64 = std.f64.trunc(x)
+    let scaled: f64 = (x - whole) * 1e6
+    let us: f64 = std.f64.trunc(scaled)
+    let rest: f64 = scaled - us
+    let total: i64 = whole.to_i64() * SECOND + us.to_i64()
+    let near: f64 = std.f64.round(rest)
+    if std.f64.abs(near - rest) == 0.5 {
+        let odd: f64 = if total % 2 != 0 { 1.0 } else { 0.0 }
+        return total + (2.0 * std.f64.round((rest + odd) * 0.5) - odd).to_i64()
+    }
+    total + near.to_i64()
+}
+
+/// `td.total_seconds()`
+@inline
+pub fn to_seconds(us: i64) -> f64 { us.to_f64() / 1e6 }
+
+/// Whole milliseconds, halves to even, for the formats that count in them.
+pub fn to_millis(us: i64) -> i64 { std.f64.round_ties_even(to_seconds(us) * 1000.0).to_i64() }
+
+/// `str(timedelta)`, the form ffmpeg takes for `-ss` and `-t`: `1:02:03.500000`.
+pub fn clock(us: i64) -> str {
+    let days: i64 = std.i64.div_floor(us, 86400 * SECOND)
+    let rest: u64 = std.i64.rem_floor(us, 86400 * SECOND).to_u64()
+    let seconds: u64 = rest / 1_000_000
+    let micros: u64 = rest % 1_000_000
+    let out: str = ""
+    if days != 0 {
+        let plural: str = if days == 1 || days == -1 { "" } else { "s" }
+        out.push("$days day$plural, ")
+    }
+    out.push("${seconds / 3600}:")
+    push_padded(mut out, seconds / 60 % 60, 2)
+    out.push(":")
+    push_padded(mut out, seconds % 60, 2)
+    if micros != 0 {
+        out.push(".")
+        push_padded(mut out, micros, 6)
+    }
+    out
+}
+
+/// `x` with zeros in front up to `width` digits.
+@inline
+pub fn push_padded(mut out: str, x: u64, width: u64) { out.push_u64_pad_start(x, width, std.text.Char(48)) }
+
+/// `HH:MM:SS`, a separator and `mmm` from a count of milliseconds.
+pub fn push_stamp(mut out: str, ms: u64, separator: str) {
+    push_padded(mut out, ms / 3_600_000, 2)
+    out.push(":")
+    push_padded(mut out, ms / 60_000 % 60, 2)
+    out.push(":")
+    push_padded(mut out, ms / 1000 % 60, 2)
+    out.push(separator)
+    push_padded(mut out, ms % 1000, 3)
+}

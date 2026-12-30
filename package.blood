@@ -1,0 +1,10 @@
+/// `bloodsubsync`: language-agnostic synchronization of subtitles with video, a port of ffsubsync to Blood.
+Package {
+    name: "bloodsubsync"
+    version: "0.1.0"
+    deps: [Dep { name: "tar", source: .Blood }, Dep { name: "zip", source: .Blood }]
+    src: "src"
+    entry: "bloodsubsync.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    toolchain: "0.0.28"
+}

@@ -1,0 +1,22 @@
+namespace bloodsubsync
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let words: Vec<str> = []
+    loop { words.push(std.sys.Env.arg(words.len()) ?? { break }) }
+    let request: bloodsubsync.cli.Request = bloodsubsync.cli.parse(words) catch {
+        e => {
+            std.sys.Stdio.eprintln("${bloodsubsync.cli.USAGE}\nbloodsubsync: error: $e")
+            return 2
+        },
+    }
+    match move request {
+        .Run { args } => bloodsubsync.run.all(move args),
+        .Help => say(bloodsubsync.cli.help()),
+        .Version => say("bloodsubsync ${bloodsubsync.cli.VERSION}\n"),
+    }
+}
+
+priv fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) ?? { return 1 }
+    0
+}

@@ -1,0 +1,21 @@
+namespace bloodsubsync.progress
+
+test "the bar fills up with the share that is done" {
+    assert bar(50, 45.0, .Some(90.0)) == " 50% |###############---------------| 0:00:45 of 0:01:30"
+    assert bar(2, 125.0, .None) == "0:02:05 listened to"
+}
+
+test "percentages are printed once each" provide { std.sys.Stdio.Capture } {
+    let m: Meter = Meter.new(.Percent, .Some(200.0))
+    for _ in 0..4 { m.advance(1.0) }
+    m.advance(500.0)
+    m.finish()
+    assert std.sys.Stdio.Capture.stdout_text()? == "0\n1\n2\n100\n"
+}
+
+test "without a terminal there is no bar" provide { std.sys.Stdio.Capture } {
+    let m: Meter = Meter.new(.Bar, .Some(200.0))
+    m.advance(100.0)
+    m.finish()
+    assert std.sys.Stdio.Capture.stderr_text()? == ""
+}

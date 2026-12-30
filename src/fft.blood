@@ -1,0 +1,122 @@
+/// The Fourier transform behind the cross-correlation of speech signals, on separate real and
+/// imaginary parts.
+///
+/// The forward transform leaves the spectrum in bit-reversed order and the inverse one expects it
+/// so: a product of spectra does not care, and neither has to shuffle its data.
+namespace bloodsubsync.fft
+
+/// Below this size a transform fits the cache and runs stage by stage; above it, half by half.
+priv const BLOCK: u64 = 16384
+
+/// The roots of unity for transforms of one power of two and all smaller ones.
+pub struct Plan {
+    pub size: u64
+    /// The roots for butterflies `h` apart are at `h..2h`.
+    priv cos: Vec<f64>
+    priv sin: Vec<f64>
+}
+
+/// A plan for `size` points, a power of two.
+pub fn Plan.new(size: u64) -> Plan requires size > 0 && size & (size - 1) == 0 {
+    let cos: Vec<f64> = Vec.filled(std.num.max(size, 2), 1.0)
+    let sin: Vec<f64> = Vec.filled(std.num.max(size, 2), 0.0)
+    let h: u64 = size / 2
+    if h > 0 {
+        let step: f64 = std.f64.PI / h.to_f64()
+        for k in 0..h {
+            let (s, c) = std.f64.sin_cos(step * k.to_f64())
+            cos[h + k] = c
+            sin[h + k] = s
+        }
+        h /= 2
+    }
+    while h > 0 {
+        for k in 0..h {
+            cos[h + k] = cos[2 * (h + k)]
+            sin[h + k] = sin[2 * (h + k)]
+        }
+        h /= 2
+    }
+    Plan { size, cos, sin }
+}
+
+/// Butterflies between the halves of `x[from..from + 2h]`, then the turn that makes the upper half
+/// a transform of its own.
+priv fn split_halves(p: Plan, mut re: Vec<f64>, mut im: Vec<f64>, from: u64, h: u64) {
+    let wr: [f64] = p.cos[h..2 * h]
+    let wi: [f64] = p.sin[h..2 * h]
+    for k in 0..h {
+        let i: u64 = from + k
+        let j: u64 = i + h
+        let (r0, i0, r1, i1) = (re[i], im[i], re[j], im[j])
+        let r: f64 = r0 - r1
+        let m: f64 = i0 - i1
+        re[i] = r0 + r1
+        im[i] = i0 + i1
+        re[j] = r * wr[k] + m * wi[k]
+        im[j] = m * wr[k] - r * wi[k]
+    }
+}
+
+/// Undoes `split_halves`, up to a factor of two.
+priv fn join_halves(p: Plan, mut re: Vec<f64>, mut im: Vec<f64>, from: u64, h: u64) {
+    let wr: [f64] = p.cos[h..2 * h]
+    let wi: [f64] = p.sin[h..2 * h]
+    for k in 0..h {
+        let i: u64 = from + k
+        let j: u64 = i + h
+        let (r0, i0, r1, i1) = (re[i], im[i], re[j], im[j])
+        let r: f64 = r1 * wr[k] - i1 * wi[k]
+        let m: f64 = i1 * wr[k] + r1 * wi[k]
+        re[i] = r0 + r
+        im[i] = i0 + m
+        re[j] = r0 - r
+        im[j] = i0 - m
+    }
+}
+
+priv fn forward_part(p: Plan, mut re: Vec<f64>, mut im: Vec<f64>, from: u64, size: u64) {
+    if size > BLOCK {
+        split_halves(p, mut re, mut im, from, size / 2)
+        forward_part(p, mut re, mut im, from, size / 2)
+        forward_part(p, mut re, mut im, from + size / 2, size / 2)
+        return
+    }
+    let h: u64 = size / 2
+    while h > 0 {
+        let at: u64 = from
+        while at < from + size {
+            split_halves(p, mut re, mut im, at, h)
+            at += 2 * h
+        }
+        h /= 2
+    }
+}
+
+priv fn inverse_part(p: Plan, mut re: Vec<f64>, mut im: Vec<f64>, from: u64, size: u64) {
+    if size > BLOCK {
+        inverse_part(p, mut re, mut im, from, size / 2)
+        inverse_part(p, mut re, mut im, from + size / 2, size / 2)
+        join_halves(p, mut re, mut im, from, size / 2)
+        return
+    }
+    let h: u64 = 1
+    while h < size {
+        let at: u64 = from
+        while at < from + size {
+            join_halves(p, mut re, mut im, at, h)
+            at += 2 * h
+        }
+        h *= 2
+    }
+}
+
+/// The spectrum of `re + i*im`, in bit-reversed order.
+pub fn Plan.forward(p: Plan, mut re: Vec<f64>, mut im: Vec<f64>) requires re.len() == p.size && im.len() == p.size {
+    forward_part(p, mut re, mut im, 0, p.size)
+}
+
+/// The signal behind a bit-reversed spectrum, times the number of points.
+pub fn Plan.inverse(p: Plan, mut re: Vec<f64>, mut im: Vec<f64>) requires re.len() == p.size && im.len() == p.size {
+    inverse_part(p, mut re, mut im, 0, p.size)
+}

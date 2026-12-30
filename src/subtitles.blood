@@ -1,0 +1,227 @@
+/// A subtitle file of any supported format: its cues, when they are shown and which of them are speech.
+namespace bloodsubsync.subtitles
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Srt, Ass, Ssa, Sub, Vtt }
+
+pub enum Body {
+    Plain { cues: Vec<bloodsubsync.srt.Cue> },
+    Styled { script: bloodsubsync.script.Script },
+}
+
+pub struct Subtitles {
+    pub kind: Kind
+    /// What the file was written in.
+    pub charset: bloodsubsync.charset.Charset
+    pub spans: Vec<bloodsubsync.time.Span>
+    /// Whether a cue is speech, parallel to `spans`.
+    pub spoken: Vec<bool>
+    pub body: Body
+}
+
+pub struct Options {
+    /// The name of a character set, or `infer`.
+    pub encoding: str = "infer"
+    /// Longer cues are cut to this.
+    pub max_seconds: f64 = 10.0
+    /// Cues that start earlier are dropped.
+    pub start_seconds: i64 = 0
+    /// Refuse SubRip text that belongs to no cue.
+    pub strict: bool = false
+}
+
+pub enum Error {
+    /// The text is not what its format asks for, or its encoding has an unknown name.
+    Unreadable { why: str },
+    UnsupportedInput { extension: str },
+    UnsupportedOutput { extension: str },
+    /// MicroDVD counts frames, and the input does not say how many there are in a second.
+    NoFrameRate,
+    MergeStyled,
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .Unreadable { why } => out.push(why),
+            .UnsupportedInput { extension } => out.push("unsupported format: $extension"),
+            .UnsupportedOutput { extension } => out.push("unsupported output format: $extension"),
+            .NoFrameRate => out.push("writing a .sub file needs the frame rate, which the input does not tell"),
+            .MergeStyled => out.push("only srt subtitles can be merged"),
+        }
+    }
+}
+
+/// The format an extension without its dot stands for.
+pub fn Kind.of(extension: str) -> Option<Kind> {
+    match extension.lower() {
+        "srt" => .Some(.Srt),
+        "ass" => .Some(.Ass),
+        "ssa" => .Some(.Ssa),
+        "sub" => .Some(.Sub),
+        "vtt" => .Some(.Vtt),
+        _ => .None,
+    }
+}
+
+pub fn read(data: [u8], kind: Kind, o: Options) -> Subtitles needs { std.Log } fails { Error } {
+    let charset: bloodsubsync.charset.Charset = if o.encoding == "infer" { bloodsubsync.charset.detect(data) } else { bloodsubsync.charset.find(o.encoding) catch { e => fail .Unreadable { why: "$e" } } }
+    if o.encoding == "infer" { std.Log.info("detected encoding: ${charset.name()}") }
+    let decoded: str = bloodsubsync.charset.decode(data, charset)
+    let text: str = bloodsubsync.text.strip(decoded).to_owned()
+    let spans: Vec<bloodsubsync.time.Span> = []
+    let body: Body = if kind == .Srt {
+        let parsed: bloodsubsync.srt.Parsed = bloodsubsync.srt.parse(text, o.strict) catch { e => fail .Unreadable { why: "$e" } }
+        spans = std.mem.take(mut parsed.spans)
+        let cues: Vec<bloodsubsync.srt.Cue> = std.mem.take(mut parsed.cues)
+        keep(mut cues, trim(mut spans, o))
+        .Plain { cues }
+    } else {
+        let script: bloodsubsync.script.Script = bloodsubsync.script.parse(text) catch { e => fail .Unreadable { why: "$e" } }
+        spans = std.mem.take(mut script.spans)
+        keep(mut script.events, trim(mut spans, o))
+        .Styled { script }
+    }
+    let subs: Subtitles = Subtitles { kind, charset, spans, spoken: [], body }
+    let n: u64 = subs.spans.len()
+    subs.spoken = Vec.from_fn(n, { i => !bloodsubsync.speech.is_metadata(subs.text(i), i == 0 || i + 1 == n) })
+    subs
+}
+
+pub fn Subtitles.text(s: Subtitles, i: u64) -> str {
+    match s.body {
+        .Plain { cues } => cues[i].text.clone(),
+        .Styled { script } => script.events[i].text.clone(),
+    }
+}
+
+/// Drops the cues before the start and shortens those that stay for too long. Returns which were kept.
+priv fn trim(mut spans: Vec<bloodsubsync.time.Span>, o: Options) -> Vec<bool> {
+    let start: i64 = o.start_seconds * bloodsubsync.time.SECOND
+    let longest: i64 = bloodsubsync.time.from_seconds(std.f64.min(o.max_seconds, 1e9))
+    let kept: Vec<bool> = Vec.from_fn(spans.len(), { i => spans[i].start >= start })
+    keep(mut spans, kept)
+    for span in mut spans { span.end = std.num.min(span.end, span.start + longest) }
+    kept
+}
+
+/// Leaves only the items whose flag is set.
+priv fn keep<T>(mut items: Vec<T>, kept: [bool]) {
+    let i: u64 = 0
+    items.retain({ _ =>
+        i += 1
+        kept[i - 1]
+    })
+}
+
+/// The spans with every time multiplied by `ratio`.
+pub fn scaled(spans: [bloodsubsync.time.Span], ratio: f64) -> Vec<bloodsubsync.time.Span> {
+    Vec.from_fn(spans.len(), { i => bloodsubsync.time.Span {
+        start: bloodsubsync.time.from_seconds(bloodsubsync.time.to_seconds(spans[i].start) * ratio),
+        end: bloodsubsync.time.from_seconds(bloodsubsync.time.to_seconds(spans[i].end) * ratio),
+    } })
+}
+
+/// The spans moved by one offset each, in seconds.
+pub fn shifted(spans: [bloodsubsync.time.Span], offsets: [f64]) -> Vec<bloodsubsync.time.Span> requires offsets.len() == spans.len() {
+    Vec.from_fn(spans.len(), { i =>
+        let by: i64 = bloodsubsync.time.from_seconds(offsets[i])
+        bloodsubsync.time.Span { start: spans[i].start + by, end: spans[i].end + by }
+    })
+}
+
+/// The file with its cues shown at `spans`, in the format `extension` stands for.
+pub fn Subtitles.compose(s: Subtitles, spans: [bloodsubsync.time.Span], extension: str) -> str needs { std.Log } fails { Error } {
+    let kind: Kind = Kind.of(extension) ?? { fail .UnsupportedOutput { extension: extension.clone() } }
+    match s.body {
+        .Plain { cues } => {
+            let text: str = bloodsubsync.srt.compose(cues, spans)
+            if kind == .Srt { return text }
+            let script: bloodsubsync.script.Script = bloodsubsync.script.parse(text) catch { e => fail .Unreadable { why: "$e" } }
+            styled(script, script.spans, kind)?
+        },
+        .Styled { script } => styled(script, spans, kind)?,
+    }
+}
+
+priv fn styled(script: bloodsubsync.script.Script, spans: [bloodsubsync.time.Span], kind: Kind) -> str fails { Error } {
+    match kind {
+        .Ass => script.to_substation(spans, false),
+        .Ssa => script.to_substation(spans, true),
+        .Srt => script.to_stamped(spans, false),
+        .Vtt => script.to_stamped(spans, true),
+        .Sub => script.to_microdvd(spans) ?? { fail .NoFrameRate },
+    }
+}
+
+/// `spans` of `s` joined with the cues of `reference`: every cue takes in the nearest one of the other
+/// file, the reference first. Both have to be SubRip.
+pub fn merged(reference: Subtitles, s: Subtitles, spans: [bloodsubsync.time.Span]) -> Subtitles fails { Error } {
+    let first: [bloodsubsync.srt.Cue] = match reference.body { .Plain { cues } => cues, .Styled { script: _ } => { fail .MergeStyled } }
+    let second: [bloodsubsync.srt.Cue] = match s.body { .Plain { cues } => cues, .Styled { script: _ } => { fail .MergeStyled } }
+    let out: Subtitles = Subtitles { kind: .Srt, charset: s.charset, spans: [], spoken: [], body: .Plain { cues: [] } }
+    let cues: Vec<bloodsubsync.srt.Cue> = []
+    for pair in pairs(reference.spans, spans) {
+        // The first cue of a pair gives the time and the number.
+        let cue: bloodsubsync.srt.Cue = if pair.lead.second { second[pair.lead.at].clone() } else { first[pair.lead.at].clone() }
+        out.spans.push(if pair.lead.second { spans[pair.lead.at] } else { reference.spans[pair.lead.at] })
+        if pair.tail is .Some(t) {
+            cue.text.push("\n")
+            cue.text.push(if t.second { second[t.at].text } else { first[t.at].text })
+        }
+        cues.push(cue)
+    }
+    out.spoken = Vec.filled(cues.len(), true)
+    out.body = .Plain { cues }
+    out
+}
+
+/// A cue of the first or the second file.
+@derive(Copy, Eq, Show)
+pub struct Pick {
+    pub second: bool
+    pub at: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Pair {
+    pub lead: Pick
+    pub tail: Option<Pick>
+}
+
+/// The cues of two files in the order of time. A cue is paired with the nearer of its two neighbours from
+/// the other file. Cues passed over stay alone, and so do all that are left once one file has ended.
+pub fn pairs(first: [bloodsubsync.time.Span], second: [bloodsubsync.time.Span]) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < first.len() && b < second.len() {
+        let swapped: bool = first[a].start >= second[b].start
+        let early: [bloodsubsync.time.Span] = if swapped { second } else { first }
+        let late: [bloodsubsync.time.Span] = if swapped { first } else { second }
+        let e: u64 = if swapped { b } else { a }
+        let l: u64 = if swapped { a } else { b }
+        let target: i64 = late[l].start
+        let before: u64 = e
+        while e < early.len() && early[e].start < target {
+            e += 1
+            if e == early.len() || early[e].start < target {
+                out.push(Pair { lead: Pick { second: swapped, at: before }, tail: .None })
+                before = e
+            }
+        }
+        if before < early.len() {
+            let nearest: u64 = if target - early[before].start < early[e].start - target { before } else { e }
+            let other: Pick = Pick { second: !swapped, at: l }
+            let near: Pick = Pick { second: swapped, at: nearest }
+            out.push(if swapped { Pair { lead: other, tail: .Some(near) } } else { Pair { lead: near, tail: .Some(other) } })
+            if nearest == e { e += 1 }
+            l += 1
+        }
+        a = if swapped { l } else { e }
+        b = if swapped { e } else { l }
+    }
+    for i in a..first.len() { out.push(Pair { lead: Pick { second: false, at: i }, tail: .None }) }
+    for i in b..second.len() { out.push(Pair { lead: Pick { second: true, at: i }, tail: .None }) }
+    out
+}

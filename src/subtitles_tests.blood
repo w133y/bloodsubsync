@@ -1,0 +1,45 @@
+namespace bloodsubsync.subtitles
+
+priv fn at(start: f64, end: f64) -> bloodsubsync.time.Span {
+    bloodsubsync.time.Span { start: bloodsubsync.time.from_seconds(start), end: bloodsubsync.time.from_seconds(end) }
+}
+
+priv const FILE: str = "1\n00:00:01,000 --> 00:00:03,000\nПерший\n\n2\n00:00:10,000 --> 00:00:40,000\n[шум]\n\n"
+
+test "extensions name formats in any case" {
+    assert Kind.of("SRT") == .Some(.Srt)
+    assert Kind.of("vtt") == .Some(.Vtt)
+    assert Kind.of("mkv") is .None
+}
+
+test "cues before the start are dropped and long ones shortened" provide { std.Log.Null } {
+    let s: Subtitles = read(FILE, .Srt, Options { encoding: "infer", max_seconds: 10.0, start_seconds: 5, strict: false })?
+    assert s.spans == [at(10.0, 20.0)]
+    assert s.text(0) == "[шум]"
+}
+
+test "spans are moved and stretched" {
+    let spans: Vec<bloodsubsync.time.Span> = [at(1.0, 2.0), at(3.0, 4.0)]
+    assert shifted(spans, [0.5, -1.0]) == [at(1.5, 2.5), at(2.0, 3.0)]
+    assert scaled(spans, 1.5) == [at(1.5, 3.0), at(4.5, 6.0)]
+}
+
+test "a file is written in the format its name asks for" provide { std.Log.Null } {
+    let s: Subtitles = read(FILE, .Srt, Options { encoding: "utf-8", max_seconds: 60.0, start_seconds: 0, strict: false })?
+    assert s.compose(s.spans, "srt")? == FILE
+    assert s.compose(s.spans, "ass")?.contains("Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Перший\n")
+    assert s.compose(s.spans, "vtt")?.starts_with("WEBVTT\n\n")
+    assert (try s.compose(s.spans, "docx")) is .Err(.UnsupportedOutput { extension: _ })
+}
+
+priv fn ours(at: u64) -> Pick { Pick { second: false, at } }
+priv fn theirs(at: u64) -> Pick { Pick { second: true, at } }
+
+test "merging pairs each cue with the nearest of the other file" {
+    let found: Vec<Pair> = pairs([at(1.0, 2.0), at(10.0, 11.0)], [at(1.2, 2.0), at(5.0, 6.0), at(9.9, 11.0), at(20.0, 21.0)])
+    assert found.len() == 4
+    assert found[0] == Pair { lead: ours(0), tail: .Some(theirs(0)) }
+    assert found[1] == Pair { lead: theirs(1), tail: .None }
+    assert found[2] == Pair { lead: ours(1), tail: .Some(theirs(2)) }
+    assert found[3] == Pair { lead: theirs(3), tail: .None }
+}

@@ -1,0 +1,27 @@
+namespace bloodsubsync.speech
+
+test "sounds, music and credits are not speech" {
+    for text in ["[door slams]", "<i>(sighs)</i>", "♪ ♫", "【音楽】", "  "] { assert is_metadata(text, false) }
+    assert !is_metadata("Hello [he waves]", false)
+    assert !is_metadata("Translated by - me", false)
+    assert is_metadata("Translated by - me", true)
+    assert is_metadata("English subtitles", true)
+}
+
+test "a signal has 100 samples a second" {
+    let spans: Vec<bloodsubsync.time.Span> = [bloodsubsync.time.Span { start: 1_000_000, end: 1_500_000 }, bloodsubsync.time.Span { start: 2_000_000, end: 3_000_000 }]
+    let signal: Vec<f64> = from_spans(spans, [true, false], 0.0, 1.0)?
+    assert signal.len() == 302
+    assert total(signal) == 50.0
+    assert signal[99] == 0.0 && signal[100] == 1.0 && signal[149] == 1.0 && signal[150] == 0.0
+    assert extent(signal) == .Some(49)
+}
+
+test "stretched subtitles count for less" {
+    let signal: Vec<f64> = from_spans([bloodsubsync.time.Span { start: 0, end: 1_000_000 }], [true], 0.0, 1.25)?
+    assert signal[0] == 0.8
+}
+
+test "a time stamp of a year is refused" {
+    assert (try from_seconds([(3.0e7, 3.1e7)], 0.0)) is .Err(_)
+}
