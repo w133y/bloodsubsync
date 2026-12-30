@@ -10,10 +10,19 @@ Synchronizes subtitles with video, whatever the language. This is a fork of
 bloodsubsync video.mp4 -i unsynchronized.srt -o synchronized.srt
 ~~~
 
+Install
+-------
+Download the archive for your system from the
+[latest release](https://github.com/w133y/bloodsubsync/releases/latest) and unpack it. There is nothing to
+set up besides [ffmpeg](https://ffmpeg.org/download.html): `ffmpeg` and `ffprobe` have to be on the `PATH`, or
+name their directory with `--ffmpeg-path`.
+
+- Windows 10 or 11, x86-64. The program is not signed, so Windows may ask before it runs it for the first time.
+- Linux x86-64 with glibc 2.34 or newer, such as Ubuntu 22.04 or Debian 12.
+
 Build
 -----
-There are no prebuilt programs yet. You need Blood 0.0.28 and Clang 16 or newer to build, ffmpeg and
-ffprobe to run.
+You need Blood 0.0.28 and Clang 16 or newer.
 
 ~~~
 curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
