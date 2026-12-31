@@ -18,7 +18,7 @@ permissions:
 
 env:
   BLOOD_CPU: generic
-  FFSUBSYNC: git+https://github.com/smacke/ffsubsync@de310ac
+  FFSUBSYNC: ffsubsync @ https://github.com/smacke/ffsubsync/archive/de310ac6944b8260431a48ee741e7063cec49b0f.tar.gz
   TAG: ${{ inputs.tag }}
 
 jobs:
