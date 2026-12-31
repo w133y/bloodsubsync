@@ -19,6 +19,8 @@ name their directory with `--ffmpeg-path`.
 
 - Windows 10 or 11, x86-64. The program is not signed, so Windows may ask before it runs it for the first time.
 - Linux x86-64 with glibc 2.34 or newer, such as Ubuntu 22.04 or Debian 12.
+- macOS 15 or newer. The program is made for Intel Macs; Apple Silicon needs Rosetta 2 to run it, which is
+  untested. It is not signed, so allow it once with `xattr -d com.apple.quarantine bloodsubsync`.
 
 Build
 -----
@@ -33,7 +35,8 @@ cd bloodsubsync
 blood build bloodsubsync.main -o bloodsubsync
 ~~~
 
-It was tested on Linux x86_64 (Ubuntu 24.04, ffmpeg 6.1) and on Windows 11 (ffmpeg 8.0). macOS is untested.
+It was tested on Linux x86_64 (Ubuntu 24.04, ffmpeg 6.1), on Windows 11 (ffmpeg 8.0) and on an Intel Mac
+(macOS 15, ffmpeg 9.1). Building for Apple Silicon itself is untested.
 
 The Windows program was built on Linux, and building on Windows itself is untested. Blood writes the code
 for Windows with
@@ -45,6 +48,10 @@ blood build bloodsubsync.main --emit ir --target x86_64-pc-windows-msvc -o ir-wi
 and Clang and `lld-link` turn it into a program with the libraries of the Visual Studio Build Tools and the
 Windows SDK. Blood's [Windows guide](https://github.com/anomalyco/blood/blob/dev/docs/windows-bootstrap.md)
 has the details.
+
+Blood does not run on Intel Macs either. Linux writes the code for them with `--target x86_64-apple-darwin`,
+and `sh bootstrap.sh` in the output directory builds the program on the Mac, as
+[this workflow](.github/workflows/macos.yml) does.
 
 Use
 ---
@@ -123,6 +130,7 @@ ffsubsync 0.5.1 served as the reference for every part:
 
 - 38 runs on video, audio and subtitles gave byte-identical files, on Linux and on Windows. Offsets, scores
   and framerate ratios were identical too, except for the score of `--vad auditok`, for the reason above.
+- 11 runs on made-up speech gave byte-identical files on an Intel Mac.
 - The voice detector gave the same answers as WebRTC's C code on 24,000 windows at each of 8, 16, 32 and
   48 kHz.
 - 20,000 random srt files, 6,000 styled scripts written in five formats, 150 merges and 252 random inputs
