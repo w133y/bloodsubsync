@@ -7,13 +7,18 @@ on:
       tag:
         description: Release to add the program to, such as v0.1.0. Leave empty to only build and test.
         required: false
+      runner:
+        description: Mac to use. Take the other one if GitHub has none of these free.
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -41,11 +46,13 @@ jobs:
       - name: Build
         env:
           BLOOD_CPU: generic
+          MACOSX_DEPLOYMENT_TARGET: "15.0"
         run: |
           blood build bloodsubsync.main -o bloodsubsync
           ./bloodsubsync --version
           file bloodsubsync
           otool -L bloodsubsync
+          vtool -show-build bloodsubsync | tee /dev/stderr | grep -qE 'minos 15(\.0)?$'
       - name: Compare with ffsubsync
         run: python .github/compare.py ./bloodsubsync ffsubsync
       - name: Pack
