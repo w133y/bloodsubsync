@@ -1,4 +1,4 @@
-# Builds the program on a Mac, tests it and compares it with ffsubsync. Started by hand.
+# Builds the program for a Mac, tests it and compares it with ffsubsync. Started by hand.
 name: macOS
 
 on:
@@ -7,18 +7,95 @@ on:
       tag:
         description: Release to add the program to, such as v0.1.0. Leave empty to only build and test.
         required: false
-      runner:
-        description: Mac to use. Take the other one if GitHub has none of these free.
+      mac:
+        description: Mac to build for. The Intel program also runs on Apple Silicon, through Rosetta 2.
         type: choice
-        options: [macos-26, macos-15]
-        default: macos-26
+        options: [intel, apple-silicon]
+        default: intel
 
 permissions:
   contents: read
 
+env:
+  BLOOD_CPU: generic
+  FFSUBSYNC: git+https://github.com/smacke/ffsubsync@de310ac
+  TAG: ${{ inputs.tag }}
+
 jobs:
-  build:
-    runs-on: ${{ inputs.runner }}
+  # Blood does not run on Intel Macs, so Linux writes the code for them and clang on the Mac does the rest.
+  code:
+    if: inputs.mac == 'intel'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check that the release has the same code
+        if: inputs.tag != ''
+        run: git diff --exit-code "refs/tags/$TAG" -- src package.blood package.lock
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check and test
+        run: |
+          blood check
+          blood lint
+          blood test
+      - name: Write the code for Intel Macs
+        run: |
+          blood build bloodsubsync.main --emit ir --target x86_64-apple-darwin -o code
+          mkdir licenses
+          cp "$HOME/.blood/default/"{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} licenses/
+          tar -czf code.tar.gz code licenses
+      - uses: actions/upload-artifact@v4
+        with:
+          name: code
+          path: code.tar.gz
+          if-no-files-found: error
+
+  intel:
+    needs: code
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: code
+      - name: Build
+        run: |
+          tar -xzf code.tar.gz
+          sh code/bootstrap.sh
+          mv code/blood0 bloodsubsync
+          .github/check-mac.sh bloodsubsync x86_64
+      # Homebrew has no ready ffmpeg for Intel Macs
+      - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
+        with:
+          environment-name: ffmpeg
+          create-args: -c conda-forge ffmpeg
+          init-shell: none
+      - name: Install ffsubsync
+        run: |
+          echo "${MAMBA_ROOT_PREFIX:?}/envs/ffmpeg/bin" >> "$GITHUB_PATH"
+          python -m pip install --quiet --prefer-binary "$FFSUBSYNC"
+      - name: Compare with ffsubsync
+        run: python .github/compare.py ./bloodsubsync ffsubsync
+      - name: Pack
+        run: .github/pack-mac.sh bloodsubsync x86_64 licenses
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: bloodsubsync-*.tar.gz
+          if-no-files-found: error
+
+  apple-silicon:
+    if: inputs.mac == 'apple-silicon'
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -29,15 +106,13 @@ jobs:
           python-version: "3.12"
       - name: Check that the release has the same code
         if: inputs.tag != ''
-        env:
-          TAG: ${{ inputs.tag }}
         run: git diff --exit-code "refs/tags/$TAG" -- src package.blood package.lock
       - name: Install Blood, ffmpeg and ffsubsync
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           brew install --quiet ffmpeg
-          python -m pip install --quiet "git+https://github.com/smacke/ffsubsync@de310ac"
+          python -m pip install --quiet --prefer-binary "$FFSUBSYNC"
       - name: Check and test
         run: |
           blood check
@@ -45,49 +120,39 @@ jobs:
           blood test
       - name: Build
         env:
-          BLOOD_CPU: generic
           MACOSX_DEPLOYMENT_TARGET: "15.0"
         run: |
           blood build bloodsubsync.main -o bloodsubsync
-          ./bloodsubsync --version
-          file bloodsubsync
-          otool -L bloodsubsync
-          vtool -show-build bloodsubsync | tee /dev/stderr | grep -qE 'minos 15(\.0)?$'
+          .github/check-mac.sh bloodsubsync arm64
       - name: Compare with ffsubsync
         run: python .github/compare.py ./bloodsubsync ffsubsync
       - name: Pack
-        run: |
-          name="bloodsubsync-$(./bloodsubsync --version | cut -d' ' -f2)-macos-arm64"
-          mkdir -p "$name/licenses-of-blood"
-          cp bloodsubsync README.md LICENSE THIRD_PARTY_NOTICES.md "$name/"
-          cp "$HOME/.blood/default/"{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$name/licenses-of-blood/"
-          tar -czf "$name.tar.gz" "$name"
-          shasum -a 256 "$name.tar.gz"
+        run: .github/pack-mac.sh bloodsubsync arm64 "$HOME/.blood/default"
       - uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: "*.tar.gz"
+          path: bloodsubsync-*.tar.gz
           if-no-files-found: error
 
   release:
-    needs: build
-    if: inputs.tag != ''
+    needs: [intel, apple-silicon]
+    if: ${{ !cancelled() && inputs.tag != '' && (needs.intel.result == 'success' || needs.apple-silicon.result == 'success') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: macos
       - name: Add the program and its checksum to the release
         run: |
+          file=$(ls bloodsubsync-*.tar.gz)
           gh release download "$TAG" --pattern SHA256SUMS.txt
-          grep -v macos SHA256SUMS.txt > sums || true
-          sha256sum *.tar.gz >> sums
+          grep -vF "  $file" SHA256SUMS.txt > sums || true
+          sha256sum "$file" >> sums
           mv sums SHA256SUMS.txt
           cat SHA256SUMS.txt
-          gh release upload "$TAG" *.tar.gz SHA256SUMS.txt --clobber
+          gh release upload "$TAG" "$file" SHA256SUMS.txt --clobber
