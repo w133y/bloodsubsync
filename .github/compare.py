@@ -10,8 +10,10 @@ import subprocess
 import sys
 import tempfile
 import wave
+from concurrent.futures import ThreadPoolExecutor
 
 RATE = 48000
+POOL = ThreadPoolExecutor(min(4, os.cpu_count() or 1))
 WORDS = "water river morning letter window garden captain story winter mountain answer music island signal".split()
 
 
@@ -44,10 +46,10 @@ def make(folder):
     os.chdir(folder)
     sound = bytearray(RATE * 2 * 12)
     cues = []
-    for _ in range(45):
-        text = " ".join(rnd.choices(WORDS, k=rnd.randint(3, 9)))
+    texts = [" ".join(rnd.choices(WORDS, k=rnd.randint(3, 9))) for _ in range(45)]
+    for text, spoken in zip(texts, POOL.map(speak, texts, [f"cue{i}.wav" for i in range(45)])):
         start = len(sound) / (2 * RATE)
-        sound += speak(text, "cue.wav")
+        sound += spoken
         cues.append((start, len(sound) / (2 * RATE), text))
         sound += bytes(2 * int(RATE * rnd.choice([0.2, 0.6, 1.5, 4.0])))
     with wave.open("sound.wav", "wb") as w:
@@ -76,21 +78,23 @@ CASES = [
 ]
 
 
+def written(program, case, out):
+    subprocess.run([program, *case, "-o", out], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    if os.path.exists(out):
+        with open(out, "rb") as f:
+            return f.read()
+
+
 def main():
-    programs = [shutil.which(p) or os.path.abspath(p) for p in sys.argv[1:3]]
+    programs = [os.path.abspath(shutil.which(p) or p) for p in sys.argv[1:3]]
     different = 0
     with tempfile.TemporaryDirectory() as folder:
         make(folder)
-        for case in CASES:
-            written = []
-            for program in programs:
-                subprocess.run([program, *case, "-o", "out.srt"], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-                written.append(open("out.srt", "rb").read() if os.path.exists("out.srt") else None)
-                if written[-1] is not None:
-                    os.remove("out.srt")
-            same = written[0] is not None and written[0] == written[1]
+        runs = [[POOL.submit(written, p, case, f"out{i}-{k}.srt") for k, p in enumerate(programs)] for i, case in enumerate(CASES)]
+        for case, (ours, theirs) in zip(CASES, runs):
+            same = ours.result() is not None and ours.result() == theirs.result()
             different += not same
-            print("same     " if same else "DIFFERENT", " ".join(case))
+            print("same     " if same else "DIFFERENT", " ".join(case), flush=True)
         os.chdir("/")
     sys.exit(1 if different else 0)
 
